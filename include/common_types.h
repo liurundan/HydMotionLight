@@ -604,6 +604,7 @@ typedef enum {
     HYD_PARAM_PUMP_RIPPLE_ORDER,        /* ripples per pump revolution (integer); 0 disables compensation */
     HYD_PARAM_PRESSURE_LIMIT_KP,        /* L/min per bar; motion-segment pressure-limit PI, 0 uses HYD_THRESH_PRESSURE_LIMIT_PI_KP */
     HYD_PARAM_PRESSURE_LIMIT_KI,        /* L/min per (bar*s); motion-segment pressure-limit PI, 0 uses HYD_THRESH_PRESSURE_LIMIT_PI_KI */
+    HYD_PARAM_PRESSURE_RELIEF_SPEED,    /* rpm; reverse pump speed for pressure relief, 0 uses HYD_PRESSURE_RELIEF_SPEED_RATIO x pump speed limit */
     HYD_PARAM_COUNT
 } HYD_ParameterNumber;
 
@@ -644,6 +645,7 @@ typedef struct {
     HYD_REAL pumpRippleOrder;            /* ripples per pump revolution (integer); 0 disables */
     HYD_REAL pressureLimitKp;            /* L/min per bar; pressure-limit PI, 0 uses the built-in default */
     HYD_REAL pressureLimitKi;            /* L/min per (bar*s); pressure-limit PI, 0 uses the built-in default */
+    HYD_REAL pressureReliefSpeedRpm;     /* rpm; reverse relief pump speed, 0 uses the built-in ratio */
 } HYD_MotionFBParams;
 
 /* ============================================================================

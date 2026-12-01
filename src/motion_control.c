@@ -2519,9 +2519,20 @@ static void HYD_UpdateMonitorPositionError(HYD_ErrorMonitor* monitor,
     monitor->positionErrorDuration = currentTime - monitor->positionErrorStartTime;
 }
 
-/* Reverse relief flow offered to the pressure controller (L/min, <= 0). liurundan */
+/* Reverse relief flow offered to the pressure controller (L/min, <= 0).
+ * Parameter 42 sets the reverse pump speed in rpm; 0 keeps
+ * HYD_PRESSURE_RELIEF_SPEED_RATIO of the pump speed limit. The pressure
+ * controller still bounds it by the pump reverse capability. */
 static HYD_REAL HYD_GetPressureReliefFlow(const HYD_MotionControlFB* fb) {
-    return -HYD_GetPumpFlowLimit(fb) * 0.16f; // 1700*0.08=136 L/min, 2000*0.08=160 L/min
+    HYD_REAL gain;
+
+    if (fb->_params.pressureReliefSpeedRpm > 0.0f) {
+        gain = HYD_PumpConfig_IsValid(&fb->pumpConfig)
+            ? HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig)
+            : fb->FLOW_TO_PUMP_SPEED_GAIN;
+        return (gain > 0.0f) ? -fb->_params.pressureReliefSpeedRpm / gain : 0.0f;
+    }
+    return -HYD_GetPumpFlowLimit(fb) * HYD_PRESSURE_RELIEF_SPEED_RATIO;
 }
 
 /* Profiled pressure reference (spec 2026-11-23 §4.2/§4.3): pressure segments
@@ -2593,6 +2604,21 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
 
     {
         HYD_TIME controllerTime = HYD_GetCurrentSegmentTime(fb);
+
+        /* Leaving a zero target (CONTINUOUSUPDATE 0 -> T): start the new
+         * reference at the measured pressure, not at the old reference left
+         * near 0 below the residual pressure. A target below the pressure
+         * continues the release at the profile fall-rate bound. */
+        if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP &&
+            !(segment->targetPressure < HYD_THRESH_PRESSURE_ZERO_TARGET_BAR) &&
+            HYD_PressureController_IsZeroTargetActive(&fb->_pressureController)) {
+            HYD_RampController_Init(&fb->_rampController, fb->AXIS_REF.pressure,
+                                    fb->_rampController.lastTimestamp);
+            if (segment->targetPressure < fb->AXIS_REF.pressure &&
+                HYD_ResolvePressureProfileLimits(fb, segment, &profileLimits)) {
+                fb->_rampController.profileRate = -profileLimits.fallRate;
+            }
+        }
 
         rampInput.targetPressure = segment->targetPressure;
         rampInput.rampRate = segment->pressureRampRate;
@@ -4131,6 +4157,7 @@ void HYD_MotionControlFB_Init(HYD_MotionControlFB* fb) {
     fb->_params.pumpRippleOrder = 0.0f;
     fb->_params.pressureLimitKp = 0.0f;
     fb->_params.pressureLimitKi = 0.0f;
+    fb->_params.pressureReliefSpeedRpm = 0.0f;
 
     /* Legacy defaults — used when pumpConfig/cylinderConfig are not configured.
      * pumpConfig and cylinderConfig are zero after memset — inactive by default. */
@@ -4762,6 +4789,7 @@ HYD_BOOL HYD_MotionControlFB_ReadParameter(const HYD_MotionControlFB* fb, int pa
         case HYD_PARAM_PUMP_RIPPLE_ORDER:              *value = fb->_params.pumpRippleOrder; break;
         case HYD_PARAM_PRESSURE_LIMIT_KP:              *value = fb->_params.pressureLimitKp; break;
         case HYD_PARAM_PRESSURE_LIMIT_KI:              *value = fb->_params.pressureLimitKi; break;
+        case HYD_PARAM_PRESSURE_RELIEF_SPEED:          *value = fb->_params.pressureReliefSpeedRpm; break;
         default: return false;
     }
     return true;
@@ -4869,6 +4897,10 @@ HYD_BOOL HYD_MotionControlFB_WriteParameter(HYD_MotionControlFB* fb, int paramNu
         case HYD_PARAM_PRESSURE_LIMIT_KI:
             if (!isfinite(value) || value < 0.0f) return false;
             fb->_params.pressureLimitKi = value;
+            break;
+        case HYD_PARAM_PRESSURE_RELIEF_SPEED:
+            if (!isfinite(value) || value < 0.0f) return false;
+            fb->_params.pressureReliefSpeedRpm = value;
             break;
         default: return false;
     }

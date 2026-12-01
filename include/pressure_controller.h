@@ -10,6 +10,12 @@
 #define HYD_RBF_GAIN_OVERRIDE_KD 0x04u
 #define HYD_RBF_DEBUG_GAIN_WINDOW_RATIO 0.20f
 
+/* Zero-target release phases (HYD_PressureControllerState.zeroDumpPhase). */
+#define HYD_PRESSURE_DUMP_IDLE    0u  /* segment target above zero */
+#define HYD_PRESSURE_DUMP_RUNNING 1u  /* full relief flow */
+#define HYD_PRESSURE_DUMP_FADING  2u  /* relief flow fading out */
+#define HYD_PRESSURE_DUMP_DONE    3u  /* released, output 0 until re-armed */
+
 typedef struct {
     HYD_REAL targetPressure;
     HYD_REAL measuredPressure;
@@ -46,6 +52,8 @@ typedef struct {
     HYD_REAL referenceDelay[HYD_PRESSURE_REF_DELAY_SAMPLES]; /* model path: reference history */
     HYD_UINT8 referenceDelayIndex;
     HYD_BOOL referenceDelayPrimed;
+    HYD_UINT8 zeroDumpPhase;   /* HYD_PRESSURE_DUMP_*: target-0 maximum-rate release */
+    HYD_REAL zeroDumpScale;    /* relief flow weight, 1 -> 0 while fading */
 } HYD_PressureControllerState;
 
 typedef struct {
@@ -86,6 +94,10 @@ void HYD_PressureController_InitState(HYD_PressureControllerState* state,
                                       HYD_TIME timestamp);
 void HYD_PressureController_RequestTracking(HYD_PressureControllerState* state,
                                            HYD_REAL trackedOutputFlow);
+/* True while the controller handles a zero target (segment target below
+ * HYD_THRESH_PRESSURE_ZERO_TARGET_BAR): the caller restarts the pressure
+ * reference at the measured pressure when the target leaves zero. */
+HYD_BOOL HYD_PressureController_IsZeroTargetActive(const HYD_PressureControllerState* state);
 /* Reference slope bounds for the profiled pressure ramp (spec 2026-11-23 §4.3):
  * rise = η·Kq_f·max(outputMax − P/R_f, r·outputMax),
  * fall = η·Kq_f·max(|reliefFlow| + P/R_f, r·outputMax),

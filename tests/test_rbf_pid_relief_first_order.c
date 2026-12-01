@@ -27,6 +27,9 @@ int main(void) {
     segment.direction = HYD_DIRECTION_HOLD;
     segment.maxFlow = 90.0;
     segment.pressureController = HYD_PRESSURE_CONTROLLER_RBF_PID;
+    /* Relief towards a 20 bar target (a 0 bar segment target selects the
+     * maximum-rate zero-target release instead). */
+    segment.targetPressure = 20.0;
 
     HYD_PressureController_InitState(&state, pressure, 0.0, 0.0);
     for (step = 0; step < 3000; ++step) {

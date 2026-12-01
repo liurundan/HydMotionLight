@@ -773,6 +773,108 @@ void HYD_PressureController_RequestTracking(HYD_PressureControllerState* state, 
     state->trackingRequested = true;
 }
 
+HYD_BOOL HYD_PressureController_IsZeroTargetActive(const HYD_PressureControllerState* state)
+{
+    return state != NULL && state->zeroDumpPhase != HYD_PRESSURE_DUMP_IDLE;
+}
+
+/* Target 0 (docs/data_deg/inject-org-1126, 2026-11-30): release at the full
+ * relief flow regardless of the reference profile and the strategy, fade out
+ * below HYD_THRESH_PRESSURE_DUMP_END_BAR, then hold 0 until the pressure rises
+ * above HYD_THRESH_PRESSURE_DUMP_REARM_BAR. The integral is held at 0, so the
+ * next build-up does not start against a wound-up reverse integral. Leaving
+ * target 0 refills the reference delay line from the new reference; adaptive
+ * strategies re-seed from the last output through tracking. Returns true
+ * when the scan is handled. */
+static HYD_BOOL HYD_ExecuteZeroTargetDump(const HYD_MotionSegment* segment,
+                                         HYD_PressureControllerState* state,
+                                         const HYD_PressureControllerInput* input,
+                                         HYD_PressureControllerOutput* output)
+{
+    const HYD_PressureStrategySpec* spec = HYD_ResolvePressureStrategySpec(segment);
+    HYD_REAL pressure = input->measuredPressure;
+    HYD_REAL reliefFlow;
+    HYD_REAL capability;
+    HYD_REAL outputFlow = 0.0;
+    HYD_BOOL releasing;
+
+    if (!(segment->targetPressure < HYD_THRESH_PRESSURE_ZERO_TARGET_BAR) ||
+        !isfinite(pressure)) {
+        if (state->zeroDumpPhase != HYD_PRESSURE_DUMP_IDLE) {
+            state->zeroDumpPhase = HYD_PRESSURE_DUMP_IDLE;
+            state->zeroDumpScale = 0.0;
+            state->referenceDelayPrimed = HYD_FALSE;
+            state->reliefActive = HYD_FALSE;
+            state->targetPressureInitialized = HYD_FALSE;
+            state->trackingRequested = spec->adaptive ? HYD_TRUE : HYD_FALSE;
+        }
+        return HYD_FALSE;
+    }
+
+    switch (state->zeroDumpPhase) {
+    case HYD_PRESSURE_DUMP_IDLE:
+        state->zeroDumpScale = 1.0;
+        state->zeroDumpPhase = (pressure > HYD_THRESH_PRESSURE_DUMP_END_BAR)
+            ? HYD_PRESSURE_DUMP_RUNNING : HYD_PRESSURE_DUMP_DONE;
+        break;
+    case HYD_PRESSURE_DUMP_RUNNING:
+        if (pressure <= HYD_THRESH_PRESSURE_DUMP_END_BAR) {
+            state->zeroDumpPhase = HYD_PRESSURE_DUMP_FADING;
+        }
+        break;
+    case HYD_PRESSURE_DUMP_DONE:
+        if (pressure > HYD_THRESH_PRESSURE_DUMP_REARM_BAR) {
+            state->zeroDumpPhase = HYD_PRESSURE_DUMP_RUNNING;
+            state->zeroDumpScale = 1.0;
+        }
+        break;
+    default:
+        break;
+    }
+    if (state->zeroDumpPhase == HYD_PRESSURE_DUMP_FADING) {
+        state->zeroDumpScale -= (HYD_REAL)HYD_DEFAULT_RBF_PID_SAMPLING_PERIOD /
+                                HYD_THRESH_PRESSURE_DUMP_FADE_S;
+        if (state->zeroDumpScale <= 1.0e-6) {
+            state->zeroDumpScale = 0.0;
+            state->zeroDumpPhase = HYD_PRESSURE_DUMP_DONE;
+        }
+    }
+
+    reliefFlow = (isfinite(input->outputMin) && input->outputMin < 0.0) ? input->outputMin : 0.0;
+    capability = HYD_ResolvePumpCapabilityMin(input);
+    if (reliefFlow < capability) reliefFlow = capability;
+    releasing = state->zeroDumpPhase == HYD_PRESSURE_DUMP_RUNNING ||
+                state->zeroDumpPhase == HYD_PRESSURE_DUMP_FADING;
+    if (releasing) {
+        outputFlow = reliefFlow * state->zeroDumpScale;
+    }
+
+    output->appliedStrategy = spec->strategy;
+    output->targetPressure = segment->targetPressure;
+    output->filteredPressure = pressure;
+    output->controlError = segment->targetPressure - pressure;
+    output->requestedOutputMin = isfinite(input->outputMin) ? input->outputMin : 0.0;
+    output->reliefPolicyMin = releasing ? reliefFlow : 0.0;
+    output->pumpCapabilityMin = capability;
+    output->effectiveOutputMin = releasing ? reliefFlow : 0.0;
+    output->unsaturatedOutputFlow = outputFlow;
+    output->outputFlow = outputFlow;
+    output->reliefActive = releasing;
+    output->samplingPeriod = (HYD_REAL)HYD_DEFAULT_RBF_PID_SAMPLING_PERIOD;
+    output->adaptiveActive = spec->adaptive;
+
+    state->initialized = true;
+    state->integralOutput = 0.0;
+    state->reliefActive = releasing;
+    state->previousError = output->controlError;
+    state->previousFilteredPressure = pressure;
+    state->previousFilteredPressureRate = 0.0;
+    state->previousOutput = outputFlow;
+    state->previousTimestamp = input->timestamp;
+    state->activeStrategy = spec->strategy;
+    return HYD_TRUE;
+}
+
 void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
                                     HYD_PressureControllerState* state,
                                     const HYD_PressureControllerInput* input,
@@ -811,6 +913,8 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
             HYD_ClampReal(input->feedforwardFlow, input->outputMin, input->outputMax),
             input->timestamp);
     }
+
+    if (HYD_ExecuteZeroTargetDump(segment, state, input, output)) return;
 
     HYD_UpdateReliefState(state, input);
     HYD_ResolvePressureControllerConfig(segment, state, input, &config);

@@ -513,6 +513,180 @@ static void test_rbf_ignores_kq(void) {
     assert(outputB.referencePressureRate == 0.0);
 }
 
+/* ===================== Zero target: maximum-rate dump (2026-11-30 inject-org-1126) =====================
+ * Target 0 ignores the reference profile and the PI: full relief flow until
+ * the pressure reaches HYD_THRESH_PRESSURE_DUMP_END_BAR, a linear fade over
+ * HYD_THRESH_PRESSURE_DUMP_FADE_S, then 0 until the pressure rises above
+ * HYD_THRESH_PRESSURE_DUMP_REARM_BAR. */
+
+static int dump_fade_scans(void) {
+    return (int)(HYD_THRESH_PRESSURE_DUMP_FADE_S / 0.001f + 0.5f);
+}
+
+static void test_zero_target_dumps_at_full_relief_until_end_pressure(void) {
+    HYD_MotionSegment segment = make_model_segment();
+    HYD_PressureControllerState state;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput output;
+    HYD_REAL previous;
+    int k;
+
+    segment.targetPressure = 0.0;
+    HYD_PressureController_InitState(&state, 50.0, 0.0, 0.0);
+    fill_model_input(&input, 0.001);
+    input.outputMin = -15.0;
+    /* The ramped reference is still on its way down: the dump ignores it. */
+    input.targetPressure = 45.0;
+    input.targetPressureRate = -300.0;
+    input.measuredPressure = 50.0;
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    assert(fabs(output.outputFlow - (-15.0)) < 1.0e-6);
+    assert(fabs(output.effectiveOutputMin - (-15.0)) < 1.0e-6);
+    assert(output.reliefActive);
+    assert(output.integralTerm == 0.0);
+
+    /* Below the old 5 bar reverse-flow floor the dump keeps full relief. */
+    input.timestamp = 0.002;
+    input.targetPressure = 0.0;
+    input.targetPressureRate = 0.0;
+    input.measuredPressure = 3.0;
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    assert(fabs(output.outputFlow - (-15.0)) < 1.0e-6);
+
+    /* At the end pressure the relief fades out monotonically. */
+    input.measuredPressure = HYD_THRESH_PRESSURE_DUMP_END_BAR - 0.1f;
+    previous = -15.0;
+    for (k = 0; k < dump_fade_scans() + 2; ++k) {
+        input.timestamp = 0.003 + 0.001 * k;
+        HYD_PressureController_Execute(&segment, &state, &input, &output);
+        assert(output.outputFlow >= previous - 1.0e-6);
+        assert(output.outputFlow <= 0.0);
+        if (k == dump_fade_scans() / 2) {
+            assert(output.outputFlow < -1.0 && output.outputFlow > -14.0);
+        }
+        previous = output.outputFlow;
+    }
+    assert(output.outputFlow == 0.0);
+
+    /* Done: pressure bouncing below the re-arm level must not restart
+     * reverse flow (the old 5 bar floor turned this into a relay). */
+    for (k = 0; k < 200; ++k) {
+        input.measuredPressure = (k % 2) ? (HYD_THRESH_PRESSURE_DUMP_REARM_BAR - 0.5f) : 0.0f;
+        HYD_PressureController_Execute(&segment, &state, &input, &output);
+        assert(output.outputFlow == 0.0);
+    }
+
+    /* Pressure rising above the re-arm level dumps again. */
+    input.measuredPressure = HYD_THRESH_PRESSURE_DUMP_REARM_BAR + 1.0f;
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    assert(fabs(output.outputFlow - (-15.0)) < 1.0e-6);
+
+    /* The pump reverse capability still bounds the dump. */
+    input.outputMin = -200.0;   /* capability: -1700 rpm / 20 = -85 L/min */
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    assert(fabs(output.outputFlow - (-85.0)) < 1.0e-4);
+}
+
+static void test_zero_target_at_low_pressure_stays_idle(void) {
+    HYD_MotionSegment segment = make_model_segment();
+    HYD_PressureControllerState state;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput output;
+
+    segment.targetPressure = 0.0;
+    HYD_PressureController_InitState(&state, 0.5, 0.0, 0.0);
+    fill_model_input(&input, 0.001);
+    input.outputMin = -15.0;
+    input.targetPressure = 0.0;
+    input.measuredPressure = 0.5;
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    assert(output.outputFlow == 0.0);
+    assert(!output.reliefActive);
+}
+
+static void test_leaving_zero_target_restarts_pi_from_measured_pressure(void) {
+    HYD_MotionSegment segment = make_model_segment();
+    HYD_PressureControllerState state;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput output;
+    HYD_REAL feedforward;
+    int k;
+
+    HYD_PressureController_InitState(&state, 100.0, 1.0, 0.0);
+    fill_model_input(&input, 0.0);
+    input.outputMin = -15.0;
+    input.targetPressure = 100.0;
+    input.measuredPressure = 100.0;
+    for (k = 1; k <= 50; ++k) {
+        input.timestamp = (HYD_TIME)k * 0.001;
+        HYD_PressureController_Execute(&segment, &state, &input, &output);
+    }
+
+    /* Release to 0 while the pressure is still high: the integral must not
+     * wind up against the reverse limit. */
+    segment.targetPressure = 0.0;
+    input.targetPressure = 0.0;
+    input.measuredPressure = 50.0;
+    for (k = 51; k <= 150; ++k) {
+        input.timestamp = (HYD_TIME)k * 0.001;
+        HYD_PressureController_Execute(&segment, &state, &input, &output);
+    }
+    assert(state.integralOutput == 0.0);
+
+    /* New build-up from the residual 3 bar: the caller restarts the reference
+     * at the measured pressure. The first scan must already deliver the model
+     * feedforward (no wound-up integral, no stale delayed reference). */
+    segment.targetPressure = 100.0;
+    input.timestamp = 0.151;
+    input.targetPressure = 3.0;
+    input.targetPressureRate = 200.0;
+    input.measuredPressure = 3.0;
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    feedforward = 200.0 / (3.2 * 20.0) + 3.0 / (5.2 * 20.0);
+    assert(fabs(output.controlError) < 1.0e-6);
+    assert(fabs(output.integralTerm) < 1.0e-6);
+    assert(!output.reliefActive);
+    assert(fabs(output.outputFlow - feedforward) < 1.0e-4);
+}
+
+static void test_leaving_zero_target_resynchronizes_rbf(void) {
+    HYD_MotionSegment segment = make_segment(HYD_PRESSURE_CONTROLLER_RBF_PID);
+    HYD_PressureControllerState state;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput output;
+    int k;
+
+    /* RBF running at 100 bar first, so its internal state is live. */
+    HYD_PressureController_InitState(&state, 60.0, 0.0, 0.0);
+    fill_input(&input, 0.0);
+    input.outputMin = -15.0;
+    input.targetPressure = 100.0;
+    input.measuredPressure = 60.0;
+    for (k = 1; k <= 50; ++k) {
+        input.timestamp = (HYD_TIME)k * 0.001;
+        HYD_PressureController_Execute(&segment, &state, &input, &output);
+    }
+    assert(state.rbfInitialized);
+    assert(!output.trackingApplied);
+
+    segment.targetPressure = 0.0;
+    input.targetPressure = 0.0;
+    for (k = 51; k <= 70; ++k) {
+        input.timestamp = (HYD_TIME)k * 0.001;
+        HYD_PressureController_Execute(&segment, &state, &input, &output);
+        assert(fabs(output.outputFlow - (-15.0)) < 1.0e-6);
+    }
+
+    /* Leaving target 0 re-seeds the adaptive controller (its pre-release
+     * state is stale) instead of continuing from it. */
+    segment.targetPressure = 100.0;
+    input.timestamp = 0.071;
+    input.targetPressure = 100.0;
+    input.measuredPressure = 3.0;
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    assert(output.trackingApplied);
+}
+
 int main(void) {
     test_rbf_basic_execution();
     test_pressure_feedback_is_not_filtered_by_controller();
@@ -530,6 +704,10 @@ int main(void) {
     test_model_conditional_integration_at_limit();
     test_model_path_flags_clipped_output_for_ripple();
     test_rbf_ignores_kq();
+    test_zero_target_dumps_at_full_relief_until_end_pressure();
+    test_zero_target_at_low_pressure_stays_idle();
+    test_leaving_zero_target_restarts_pi_from_measured_pressure();
+    test_leaving_zero_target_resynchronizes_rbf();
     puts("Pressure controller tests passed.");
     return 0;
 }

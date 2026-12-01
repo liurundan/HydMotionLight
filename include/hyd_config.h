@@ -493,6 +493,38 @@ typedef HYD_REAL HYD_TIME;
     #define HYD_PRESSURE_REF_DELAY_SAMPLES 12
 #endif
 
+/* --- 目标压力为 0 的最大速率卸压（src/pressure_controller.c、src/motion_control.c；
+ *     docs/data_deg/inject-org-1126，2026-11-30） ---
+ * 段目标 < HYD_THRESH_PRESSURE_ZERO_TARGET_BAR 时不走参考轨迹和 PI：以卸压反转流量
+ * 全速卸压，压力降到 DUMP_END 后在 DUMP_FADE 内线性淡出到 0，之后保持 0，压力回升
+ * 超过 DUMP_REARM 才再次卸压（不在低压区来回启停，避免继电器式振荡）。 */
+
+/* 视为“目标压力为 0”的上限。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_ZERO_TARGET_BAR
+    #define HYD_THRESH_PRESSURE_ZERO_TARGET_BAR 0.1f
+#endif
+
+/* 全速卸压结束压力。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_DUMP_END_BAR
+    #define HYD_THRESH_PRESSURE_DUMP_END_BAR 1.0f
+#endif
+
+/* 卸压结束后反转流量的淡出时间，避免油泵急停在压力传感器上造成的冲击。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_DUMP_FADE_S
+    #define HYD_THRESH_PRESSURE_DUMP_FADE_S 0.04f
+#endif
+
+/* 卸压完成后压力回升超过此值才再次卸压。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_DUMP_REARM_BAR
+    #define HYD_THRESH_PRESSURE_DUMP_REARM_BAR 5.0f
+#endif
+
+/* 参数 42 PRESSURE_RELIEF_SPEED 为 0 时的卸压反转转速 = 该比例 × 泵转速上限。
+ * 单位：无量纲。 */
+#ifndef HYD_PRESSURE_RELIEF_SPEED_RATIO
+    #define HYD_PRESSURE_RELIEF_SPEED_RATIO 0.16f
+#endif
+
 /* --- 泵轴角同步纹波补偿（src/pressure_ripple_comp.c；spec 2026-11-23 §4.5） --- */
 
 /* LMS 学习速率。单位：1/s。 */

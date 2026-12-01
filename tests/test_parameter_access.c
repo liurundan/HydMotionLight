@@ -282,7 +282,6 @@ static void test_pressure_limit_pi_parameters_roundtrip_and_validation(void) {
 
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_LIMIT_KP, 40, "Pressure-limit Kp is parameter 40");
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_LIMIT_KI, 41, "Pressure-limit Ki is parameter 41");
-    ASSERT_EQ((int)HYD_PARAM_COUNT, 42, "Parameter count follows parameter 41");
 
     ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KP, &value);
     ASSERT_TRUE(ok, "Pressure-limit Kp should be readable");
@@ -308,6 +307,35 @@ static void test_pressure_limit_pi_parameters_roundtrip_and_validation(void) {
     ASSERT_FLOAT_EQ(value, 2.2f, 0.0001f, "Rejected writes keep the last accepted Kp");
     ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KP, 0.0f),
                 "Zero pressure-limit Kp should select the built-in default");
+}
+
+static void test_pressure_relief_speed_parameter_roundtrip_and_validation(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+    HYD_BOOL ok;
+
+    HYD_MotionControlFB_Init(&fb);
+
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_RELIEF_SPEED, 42, "Relief pump speed is parameter 42");
+    ASSERT_EQ((int)HYD_PARAM_COUNT, 43, "Parameter count follows parameter 42");
+
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, &value);
+    ASSERT_TRUE(ok, "Relief pump speed should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Relief pump speed should default to zero (built-in ratio)");
+
+    ok = HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, 300.0f);
+    ASSERT_TRUE(ok, "Positive relief pump speed should be writable");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, &value);
+    ASSERT_FLOAT_EQ(value, 300.0f, 0.0f, "Relief pump speed should round-trip in rpm");
+
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, -1.0f),
+                "Negative relief pump speed should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, NAN),
+                "Non-finite relief pump speed should be rejected");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, &value);
+    ASSERT_FLOAT_EQ(value, 300.0f, 0.0f, "Rejected writes keep the last accepted relief speed");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, 0.0f),
+                "Zero relief pump speed should select the built-in ratio");
 }
 
 static void test_pressure_controller_type_validation(void) {
@@ -441,6 +469,7 @@ int main(void) {
     test_hydraulic_response_delay_roundtrip_and_validation();
     test_pressure_model_parameters_roundtrip_and_validation();
     test_pressure_limit_pi_parameters_roundtrip_and_validation();
+    test_pressure_relief_speed_parameter_roundtrip_and_validation();
     test_pressure_controller_type_validation();
     test_write_read_bool_roundtrip();
     test_invalid_param_number();
