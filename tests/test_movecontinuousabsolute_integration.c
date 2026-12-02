@@ -1715,7 +1715,7 @@ static void test_pump_flow_percent_input_is_validated(void) {
                 "Accepted PUMPFLOWPERCENT should anchor a flow ramp");
 }
 
-static void test_stop_takes_over_and_sets_commandaborted(void) {
+static void test_stop_takes_over_and_sets_commandaborted(bool stopDuringSustain) {
     HYD_MOVECONTINUOUSABSOLUTE cmd;
     HYD_STOP stop;
     int axisId;
@@ -1738,6 +1738,13 @@ static void test_stop_takes_over_and_sets_commandaborted(void) {
         hold_true_scan(&cmd);
     }
 
+    HYD_MotionControlFB* core = __MK_GetPublic_MotionControlFB(axisId);
+    if (stopDuringSustain) {
+        assert_run_result(run_until_inendvelocity(&cmd), "Sustain must be active before Stop");
+    }
+    ASSERT_TRUE(core->_activeSegment.mode == (stopDuringSustain ? HYD_MODE_SPEED_RAMP : HYD_MODE_POSITION),
+                "Stop must take over the selected MoveContinuousAbsolute phase");
+    ASSERT_TRUE(core->PUMP_SPEED > 0.0f, "The phase must be supplying flow before Stop");
     memset(&stop, 0, sizeof(stop));
     IEC_VAL(stop.EN) = true;
     IEC_VAL(stop.AXISID) = axisId;
@@ -1745,6 +1752,9 @@ static void test_stop_takes_over_and_sets_commandaborted(void) {
     IEC_VAL(stop.EXECUTE) = true;
     __mcl_cmd_Stop(&stop);
 
+    HYD_REAL firstVelocity = core->STATE.plannedVelocity;
+    ASSERT_TRUE(firstVelocity > 0.0f && core->PUMP_SPEED > 0.0f,
+                "Position and sustain Stop must begin with a motion deceleration ramp");
     for (int step = 0; step < MAX_SIM_STEPS; step++) {
         __HydMotion_framework_Publish();
         hold_true_scan(&cmd);
@@ -1780,6 +1790,19 @@ static void test_stop_takes_over_and_sets_commandaborted(void) {
                 "MoveContinuousAbsolute should report COMMANDABORTED after Stop takeover");
     ASSERT_TRUE(IEC_VAL(cmd.BUSY) == false,
                 "MoveContinuousAbsolute BUSY should clear after Stop takeover");
+    for (int step = 0; step < 50; ++step) {
+        __HydMotion_framework_Publish();
+        hold_stop_scan(&stop);
+    }
+    ASSERT_TRUE(core->STATE.plannedVelocity > 0.0f && core->STATE.plannedVelocity < firstVelocity &&
+                core->STATE.plannedFlow > 0.0f && IEC_VAL(stop.BUSY),
+                "Motion Stop should still be decelerating at 50 ms");
+    for (int step = 0; step < 100 && !IEC_VAL(stop.DONE); ++step) {
+        __HydMotion_framework_Publish();
+        hold_stop_scan(&stop);
+    }
+    ASSERT_TRUE(IEC_VAL(stop.DONE) && !IEC_VAL(stop.ERROR) && core->PUMP_SPEED == 0.0f,
+                "Motion Stop should finish at zero after the ramp");
 }
 
 int main(void) {
@@ -1807,7 +1830,8 @@ int main(void) {
     test_pressure_limit_stays_running_without_error();
     test_chained_same_direction_segments_keep_end_velocity_on_takeover_scan();
     test_low_acceleration_start_does_not_false_trip_position_deviation();
-    test_stop_takes_over_and_sets_commandaborted();
+    test_stop_takes_over_and_sets_commandaborted(false);
+    test_stop_takes_over_and_sets_commandaborted(true);
     test_pump_flow_percent_input_is_validated();
 
     printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);

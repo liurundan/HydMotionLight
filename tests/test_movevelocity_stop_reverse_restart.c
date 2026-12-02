@@ -345,6 +345,33 @@ static void test_pressure_limit_derates_output_without_fault(void) {
                 "Process pressure limiting should not create a library diagnostic");
     ASSERT_TRUE(IEC_VAL(mv.COMMANDABORTED) == false,
                 "Pressure-limit fault should not be reported as command preemption");
+
+    HYD_STOP stop = {0};
+    stop.EN.value = stop.EXECUTE.value = true;
+    stop.AXISID.value = axis_id;
+    stop.DECELERATION.value = 200.0f;
+    fb->AXIS_REF.pressure = 110.0f;
+    __mcl_cmd_Stop(&stop);
+    HYD_REAL startVelocity = fb->STATE.plannedVelocity;
+    ASSERT_TRUE(fb->_activeSegment.mode == HYD_MODE_SPEED_RAMP && startVelocity > 0.0f,
+                "Stop during pressure limiting must use the motion ramp");
+    ASSERT_TRUE(fb->PUMP_SPEED == 0.0f && (fb->STATE.limitFlags & HYD_LIMIT_FLAG_PRESSURE),
+                "The limiter must still clamp flow on the Stop scan");
+    for (int step = 0; step < 100; ++step) {
+        fb->AXIS_REF.pressure = 110.0f;
+        __HydMotion_framework_Publish();
+        hold_stop_scan(&stop);
+    }
+    ASSERT_TRUE(stop.BUSY.value && fb->PUMP_SPEED == 0.0f &&
+                fb->STATE.plannedVelocity > 0.0f && fb->STATE.plannedVelocity < startVelocity,
+                "Pressure limiting must constrain pump flow throughout motion deceleration");
+    for (int step = 0; step < 150 && !stop.DONE.value; ++step) {
+        fb->AXIS_REF.pressure = 110.0f;
+        __HydMotion_framework_Publish();
+        hold_stop_scan(&stop);
+    }
+    ASSERT_TRUE(stop.DONE.value && !stop.ERROR.value && fb->PUMP_SPEED == 0.0f,
+                "Pressure-limited speed Stop must finish after deceleration");
 }
 
 int main(void) {

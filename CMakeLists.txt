@@ -167,6 +167,9 @@ target_link_libraries(test_moveabsolute_stop_integration PRIVATE HydroMotionLib)
 add_executable(test_stop_immediate_done tests/test_stop_immediate_done.c)
 target_link_libraries(test_stop_immediate_done PRIVATE HydroMotionLib)
 
+add_executable(test_pressure_stop_output tests/test_pressure_stop_output.c)
+target_link_libraries(test_pressure_stop_output PRIVATE HydroMotionLib)
+
 add_executable(test_ramp_controller tests/test_ramp_controller.c)
 target_link_libraries(test_ramp_controller PRIVATE HydroMotionLib)
 
@@ -294,6 +297,7 @@ add_test(NAME test_movecontinuousabsolute_external_sim_integration
          COMMAND test_movecontinuousabsolute_external_sim_integration)
 add_test(NAME test_moveabsolute_stop_integration COMMAND test_moveabsolute_stop_integration)
 add_test(NAME test_stop_immediate_done COMMAND test_stop_immediate_done)
+add_test(NAME test_pressure_stop_output COMMAND test_pressure_stop_output)
 add_test(NAME test_ramp_controller_detailed COMMAND test_ramp_controller)
 add_test(NAME test_fault_recovery
          COMMAND test_fault_recovery
