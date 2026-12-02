@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "motion_control.h"
+#include "hyd_config.h"
 #include "segment_limits.h"
 
 static HYD_MotionSegment make_position_segment(void) {
@@ -266,6 +267,11 @@ static void test_pressure_handover_does_not_add_second_pump_slew(void) {
     assert(HYD_MotionControlFB_StartDirectCommand(
         &fb, HYD_DIRECT_CMD_PRESSURE_HANDLE, &successor, NULL,
         HYD_BUFFER_MODE_ABORT, 1.001) == HYD_DIRECT_START_STARTED);
+
+    assert(fabs(fb.PUMP_SPEED - 500.0) < 0.01);
+    assert(fabs(fb.STATE.commandedPumpSpeed - 500.0) < 0.01);
+    assert(fabs(fb.STATE.plannedFlow - 50.0f) < 0.001);
+    assert((fb.STATE.limitFlags & HYD_LIMIT_FLAG_FLOW) != 0U);
 
     fb.AXIS_REF.timestamp = 1.002;
     HYD_MotionControlFB_Cycle(&fb);
@@ -596,6 +602,83 @@ static void test_position_segment_timeout_remains_enabled(void) {
     assert(fb.DIAGNOSTIC.code == HYD_DIAG_CODE_TIMEOUT);
 }
 
+static void test_absolute_pressure_flow_cap(void) {
+    const struct {
+        HYD_REAL limit;
+        HYD_BOOL recipe;
+    } cases[] = {{60.0f, false}, {15.0f, false}, {60.0f, true}, {15.0f, true}};
+    const HYD_REAL modeLimit = 90.0f * (HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100.0f);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        HYD_MotionControlFB fb;
+        HYD_MotionSegment pressure = make_pressure_segment();
+        HYD_REAL expected = fmin(cases[i].limit, modeLimit);
+
+        HYD_MotionControlFB_Init(&fb);
+        fb.USE_RECIPE = cases[i].recipe;
+        fb.FLOW_TO_PUMP_SPEED_GAIN = 20.0f;
+        fb.PUMP_SPEED_LIMIT = 1800.0f;
+        pressure.maxFlow = cases[i].limit;
+        pressure.targetPressure = 100.0f;
+        if (cases[i].recipe) {
+            assert(HYD_MotionControlFB_LoadRecipe(&fb, &pressure, 1U));
+        } else {
+            assert(HYD_MotionControlFB_LoadDirectSegment(&fb, &pressure));
+        }
+        assert(HYD_MotionControlFB_StartSegment(&fb, 0U, 0.0));
+        for (int cycle = 1; cycle <= 200; ++cycle) {
+            fb.AXIS_REF.timestamp = cycle * 0.001;
+            HYD_MotionControlFB_Cycle(&fb);
+        }
+
+        assert(!fb.STATE.faultActive);
+        assert(fabs(fb._lastCommandedFlow - expected) < 0.001);
+        assert(fabs(fb.PUMP_SPEED - expected * 20.0f) < 0.02);
+        assert(fabs(fb._activeSegment.maxFlow - cases[i].limit) < 0.001);
+    }
+}
+
+static void test_absolute_pressure_rejects_zero_pump_capability(void) {
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment pressure = make_pressure_segment();
+
+    HYD_MotionControlFB_Init(&fb);
+    fb.USE_RECIPE = false;
+    fb.FLOW_TO_PUMP_SPEED_GAIN = 20.0f;
+    fb.PUMP_SPEED_LIMIT = 0.0f;
+    assert(HYD_MotionControlFB_StartDirectCommand(
+        &fb, HYD_DIRECT_CMD_PRESSURE_HANDLE, &pressure, NULL,
+        HYD_BUFFER_MODE_ABORT, 0.0) == HYD_DIRECT_START_REJECTED);
+    assert(fb.DIAGNOSTIC.code == HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID);
+    assert(!fb.STATE.active);
+
+    fb.USE_RECIPE = true;
+    assert(HYD_MotionControlFB_LoadRecipe(&fb, &pressure, 1U));
+    assert(!HYD_MotionControlFB_StartSegment(&fb, 0U, 0.0));
+    assert(fb.DIAGNOSTIC.code == HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID);
+    assert(!fb.STATE.active);
+}
+
+static void test_invalid_pressure_command_preserves_active_motion(void) {
+    const HYD_BufferMode modes[] = {HYD_BUFFER_MODE_BUFFER, HYD_BUFFER_MODE_ABORT};
+    HYD_MotionSegment pressure = make_pressure_segment();
+    HYD_MotionSegment position = make_position_segment();
+    HYD_MotionControlFB fb;
+
+    seed_active_segment(&fb, position, HYD_DIRECT_CMD_MOVE_ABSOLUTE);
+    fb.PUMP_SPEED_LIMIT = 0.0f;
+
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        assert(HYD_MotionControlFB_StartDirectCommand(
+            &fb, HYD_DIRECT_CMD_PRESSURE_HANDLE, &pressure, NULL,
+            modes[i], 1.001) == HYD_DIRECT_START_REJECTED);
+        assert(fb.DIAGNOSTIC.code == HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID);
+        assert(fb.STATE.active && fb._activeSegment.mode == HYD_MODE_POSITION);
+        assert(HYD_MotionControlFB_GetDirectOwnerTicket(&fb) == 1U);
+        assert(!fb._directPendingValid);
+    }
+}
+
 int main(void) {
     printf("planner_state=%zu bytes; motion_control_fb=%zu bytes\n",
            sizeof(HYD_MotionPlannerState), sizeof(HYD_MotionControlFB));
@@ -608,6 +691,9 @@ int main(void) {
     assert(sizeof(HYD_MotionControlFB) <= 3440U);
 #endif
     printf("Running bumpless direct mode handover tests...\n");
+    test_absolute_pressure_flow_cap();
+    test_absolute_pressure_rejects_zero_pump_capability();
+    test_invalid_pressure_command_preserves_active_motion();
     test_position_pressure_handover();
     test_speed_pressure_handover();
     test_pressure_position_handover();

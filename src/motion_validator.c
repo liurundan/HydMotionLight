@@ -94,6 +94,14 @@ static HYD_BOOL HYD_MotionValidator_ValidateStartRequestWithAxisRef(
         return false;
     }
 
+    if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP &&
+        HYD_MotionControlFB_GetPressureModeMaxFlow(fb) <= 0.0f) {
+        if (code != NULL) {
+            *code = HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID;
+        }
+        return false;
+    }
+
     HYD_MotionControlFB_GetEffectivePumpConfig(fb, &gain, &speedLimit);
     return HYD_PumpConverter_ValidateConfig(gain, speedLimit, code) &&
         HYD_RecipeValidator_ValidateSegment(segment,

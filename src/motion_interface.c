@@ -594,14 +594,14 @@ static HYD_BOOL resolvePressureLimit(HYD_REAL requestedLimit,
     return true;
 }
 
-/* PressureHandle is intentionally based on its fixed
- * HYD_PRESSURE_HANDLE_BASE_MAX_FLOW process envelope (hyd_config.h §14B).
- * The IEC percentage is converted once here; the core only sees
- * absolute L/min through HYD_MotionSegment.maxFlow. */
-static HYD_BOOL resolvePressureHandleFlowLimit(HYD_REAL requestedPercent,
+/* Convert the command percentage to absolute L/min at the IEC boundary. */
+static HYD_BOOL resolvePressureHandleFlowLimit(const HYD_MotionControlFB* fb,
+                                               HYD_REAL requestedPercent,
                                                HYD_REAL* resolvedLimit,
                                                IEC_WORD* errorId)
 {
+    HYD_REAL maxFlow;
+
     if (resolvedLimit == NULL || !isfinite(requestedPercent) ||
         requestedPercent <= 0.0f || requestedPercent > 100.0f) {
         if (errorId != NULL) {
@@ -610,7 +610,15 @@ static HYD_BOOL resolvePressureHandleFlowLimit(HYD_REAL requestedPercent,
         return false;
     }
 
-    *resolvedLimit = HYD_PRESSURE_HANDLE_BASE_MAX_FLOW * requestedPercent / 100.0f;
+    maxFlow = HYD_MotionControlFB_GetPressureModeMaxFlow(fb) * (requestedPercent / 100.0f);
+    if (!isfinite(maxFlow) || maxFlow <= 0.0f) {
+        if (errorId != NULL) {
+            *errorId = (IEC_WORD)HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID;
+        }
+        return false;
+    }
+
+    *resolvedLimit = maxFlow;
     return true;
 }
 
@@ -713,7 +721,7 @@ static HYD_BOOL applyPressureHandleLiveUpdate(HYD_MotionControlFB* fb,
         return true;
     }
 
-    if (!resolvePressureHandleFlowLimit(__GET_VAR(data__->FLOWLIMITPERCENT),
+    if (!resolvePressureHandleFlowLimit(fb, __GET_VAR(data__->FLOWLIMITPERCENT),
                                         &maxFlow,
                                         errorId)) {
         return false;
@@ -2735,7 +2743,7 @@ void __mcl_cmd_PressureHandle(HYD_PRESSUREHANDLE *data__)
             __SET_VAR(data__->, EXECUTE0, , execute);
             return;
         }
-        if (!resolvePressureHandleFlowLimit(__GET_VAR(data__->FLOWLIMITPERCENT),
+        if (!resolvePressureHandleFlowLimit(fb, __GET_VAR(data__->FLOWLIMITPERCENT),
                                             &maxFlow,
                                             &errorId)) {
             __SET_VAR(data__->, ERROR, , true);

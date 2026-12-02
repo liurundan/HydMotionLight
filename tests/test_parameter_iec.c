@@ -3,6 +3,7 @@
 #include <string.h>
 #include "motion_interface.h"
 #include "motion_control.h"
+#include "hyd_config.h"
 
 extern HYD_MotionControlFB* __MK_GetPublic_MotionControlFB(int index);
 
@@ -823,7 +824,7 @@ static void publish_scans(int count) {
 }
 
 static void test_pressure_handle_maps_percent_to_its_absolute_flow_limit(void) {
-    const HYD_REAL expectedLimit = HYD_PRESSURE_HANDLE_BASE_MAX_FLOW * 25.0f / 100.0f;
+    const HYD_REAL expectedLimit = 22.5f * (HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100.0f);
     HYD_PRESSUREHANDLE ph;
     HYD_MotionControlFB* fb;
 
@@ -837,24 +838,24 @@ static void test_pressure_handle_maps_percent_to_its_absolute_flow_limit(void) {
     IEC_VAL(ph.EN) = true;
     IEC_VAL(ph.EXECUTE) = true;
     IEC_VAL(ph.AXISID) = 0;
-    IEC_VAL(ph.PRESSURE) = 10.0f;
+    IEC_VAL(ph.PRESSURE) = 100.0f;
     IEC_VAL(ph.DURATION) = 1.0f;
     IEC_VAL(ph.FLOWLIMITPERCENT) = 25.0f;
     __mcl_cmd_PressureHandle(&ph);
 
     ASSERT_FLOAT_EQ(fb->_activeSegment.maxFlow, expectedLimit, 0.001f,
-                    "PressureHandle should convert 25 percent of its base flow limit");
+                    "PressureHandle should convert 25 percent of its pressure mode flow limit");
     ASSERT_FLOAT_EQ(fb->DIRECT_SEGMENT.maxFlow, expectedLimit, 0.001f,
                     "PressureHandle should persist the converted direct flow limit");
-    __HydMotion_framework_Publish();
-    ASSERT_TRUE(fb->STATE.pressureLoop.outputFlow <= expectedLimit + 0.001f,
-                "PressureHandle should keep its process flow limit in the output path");
+    publish_scans(200);
+    ASSERT_FLOAT_EQ(fb->_lastCommandedFlow, expectedLimit, 0.001f,
+                    "PressureHandle output should reach 25 percent of its pressure mode cap");
     ASSERT_TRUE(fb->STATE.pressureLoop.feedforwardFlow <= expectedLimit + 0.001f,
                 "PressureHandle feedforward flow should not exceed its converted flow limit");
 }
 
 static void test_pressure_handle_rejects_invalid_flow_limit_percents(void) {
-    const HYD_REAL invalidPercents[] = {0.0f, -1.0f, 100.1f, NAN};
+    const HYD_REAL invalidPercents[] = {0.0f, -1.0f, 100.1f, NAN, INFINITY};
     HYD_MotionControlFB* fb;
     size_t index;
 
@@ -883,6 +884,72 @@ static void test_pressure_handle_rejects_invalid_flow_limit_percents(void) {
     }
 }
 
+static void test_pressure_handle_rejects_zero_pump_capability(void) {
+    HYD_PRESSUREHANDLE ph = {0};
+
+    __HydMotion_framework_Init();
+    ensure_axis_allocated();
+    HYD_MotionControlFB* fb = __MK_GetPublic_MotionControlFB(0);
+    fb->PUMP_SPEED_LIMIT = 0.0f;
+    IEC_VAL(ph.EN) = true;
+    IEC_VAL(ph.EXECUTE) = true;
+    IEC_VAL(ph.AXISID) = 0;
+    IEC_VAL(ph.PRESSURE) = 10.0f;
+    IEC_VAL(ph.DURATION) = 1.0f;
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 100.0f;
+
+    __mcl_cmd_PressureHandle(&ph);
+
+    ASSERT_TRUE(IEC_VAL(ph.ERROR) &&
+                IEC_VAL(ph.ERRORID) == HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID,
+                "PressureHandle should report invalid runtime config with zero pump capability");
+    ASSERT_TRUE(!fb->_activeSegmentValid, "PressureHandle should not start with zero pump capability");
+}
+
+static void test_pressure_handle_uses_calibrated_pump_capability(void) {
+    const HYD_REAL expectedLimit = 32.3f * (HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100.0f);
+    HYD_PRESSUREHANDLE ph = {0};
+#if HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY
+    HYD_READSTATUS rs = {0};
+#endif
+
+    __HydMotion_framework_Init();
+    ensure_axis_allocated();
+    HYD_MotionControlFB* fb = __MK_GetPublic_MotionControlFB(0);
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(fb, HYD_PARAM_PUMP_DISPLACEMENT, 50.0f),
+                "pump displacement should be writable");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(fb, HYD_PARAM_PUMP_MAX_SPEED, 1700.0f),
+                "pump maximum speed should be writable");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(fb, HYD_PARAM_PUMP_VOLUMETRIC_EFF, 0.95f),
+                "pump efficiency should be writable");
+    IEC_VAL(ph.EN) = true;
+    IEC_VAL(ph.EXECUTE) = true;
+    IEC_VAL(ph.AXISID) = 0;
+    IEC_VAL(ph.PRESSURE) = 100.0f;
+    IEC_VAL(ph.DURATION) = 1.0f;
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 40.0f;
+
+    __mcl_cmd_PressureHandle(&ph);
+    publish_scans(200);
+
+    ASSERT_FLOAT_EQ(fb->_activeSegment.maxFlow, expectedLimit, 0.001f,
+                    "PressureHandle should apply both percentages to calibrated pump capability");
+    ASSERT_FLOAT_EQ(fb->DIRECT_SEGMENT.maxFlow, expectedLimit, 0.001f,
+                    "PressureHandle direct segment should use the calibrated pump cap");
+    ASSERT_FLOAT_EQ(fb->_lastCommandedFlow, expectedLimit, 0.001f,
+                    "PressureHandle output should reach the calibrated pump cap");
+
+#if HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY
+    IEC_VAL(rs.EN) = true;
+    IEC_VAL(rs.ENABLE) = true;
+    IEC_VAL(rs.AXISID) = 0;
+    __mcl_cmd_ReadStatus(&rs);
+    ASSERT_TRUE(IEC_VAL(rs.VALID), "ReadStatus should report the calibrated axis");
+    ASSERT_FLOAT_EQ(IEC_VAL(rs.MAXFLOW), 80.75f, 0.001f,
+                    "ReadStatus should report full hardware flow capacity");
+#endif
+}
+
 static void test_pressure_handle_respects_the_lower_pump_flow_cap(void) {
     HYD_PRESSUREHANDLE ph;
     HYD_MotionControlFB* fb;
@@ -902,24 +969,27 @@ static void test_pressure_handle_respects_the_lower_pump_flow_cap(void) {
     __mcl_cmd_PressureHandle(&ph);
     publish_scans(PRESSURE_HANDLE_SETTLE_SCANS);
 
-    ASSERT_FLOAT_EQ(fb->_activeSegment.maxFlow, HYD_PRESSURE_HANDLE_BASE_MAX_FLOW, 0.001f,
-                    "PressureHandle 100 percent should retain its full base process cap");
-    ASSERT_TRUE(fb->_lastCommandedFlow <= 2.001f,
-                "PressureHandle output should not exceed the lower pump flow capability");
-    ASSERT_TRUE(fb->_lastCommandedFlow >= 1.99f,
-                "PressureHandle output should settle at the lower pump flow capability");
-    ASSERT_TRUE(fb->_pressureController.previousOutput <= 2.001f,
-                "Pressure controller state should use the lower pump flow capability");
+    const HYD_REAL expectedLimit = 2.0f * (HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100.0f);
+    ASSERT_FLOAT_EQ(fb->_activeSegment.maxFlow, expectedLimit, 0.001f,
+                    "PressureHandle active segment should use the pump capability");
+    ASSERT_FLOAT_EQ(fb->DIRECT_SEGMENT.maxFlow, expectedLimit, 0.001f,
+                    "PressureHandle direct segment should use the pump capability");
+    ASSERT_FLOAT_EQ(fb->_lastCommandedFlow, expectedLimit, 0.001f,
+                    "PressureHandle output should reach the lower pump cap");
+    ASSERT_FLOAT_EQ(fb->_pressureController.previousOutput, expectedLimit, 0.001f,
+                    "Pressure controller state should reach the lower pump cap");
 }
 
 static void test_pressure_handle_caps_feedforward_at_low_percentage(void) {
-    const HYD_REAL expectedLimit = HYD_PRESSURE_HANDLE_BASE_MAX_FLOW * 1.0f / 100.0f;
+    const HYD_REAL expectedLimit = 0.9f * (HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100.0f);
     HYD_PRESSUREHANDLE ph;
     HYD_MotionControlFB* fb;
 
     __HydMotion_framework_Init();
     ensure_axis_allocated();
     fb = __MK_GetPublic_MotionControlFB(0);
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(fb, HYD_PARAM_MAX_FLOW, 37.0f),
+                "Max flow parameter should be writable");
 
     memset(&ph, 0, sizeof(ph));
     IEC_VAL(ph.EN) = true;
@@ -932,13 +1002,63 @@ static void test_pressure_handle_caps_feedforward_at_low_percentage(void) {
     publish_scans(PRESSURE_HANDLE_SETTLE_SCANS);
 
     ASSERT_FLOAT_EQ(fb->_activeSegment.maxFlow, expectedLimit, 0.001f,
-                    "PressureHandle 1 percent should produce a 1 percent base cap");
-    ASSERT_TRUE(fb->_lastCommandedFlow <= expectedLimit + 0.001f,
-                "PressureHandle output should respect a low process cap");
-    ASSERT_TRUE(fb->_lastCommandedFlow >= expectedLimit - 0.01f,
-                "PressureHandle output should settle at the low process cap");
+                    "PressureHandle 1 percent should produce a 1 percent pressure mode flow cap");
+    ASSERT_FLOAT_EQ(fb->DIRECT_SEGMENT.maxFlow, expectedLimit, 0.001f,
+                    "PressureHandle direct segment should retain its low flow cap");
+    ASSERT_FLOAT_EQ(fb->_lastCommandedFlow, expectedLimit, 0.001f,
+                    "PressureHandle output should reach the low flow cap");
     ASSERT_TRUE(fb->_pressureController.previousOutput <= expectedLimit + 0.001f,
                 "PressureHandle feedforward should be capped with the process limit");
+}
+
+static void test_pressure_handle_reversal_respects_lowered_percent(void) {
+    const HYD_REAL expectedLimit = 4.5f * (HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100.0f);
+    HYD_PRESSUREHANDLE ph = {0};
+
+    __HydMotion_framework_Init();
+    ensure_axis_allocated();
+    HYD_MotionControlFB* fb = __MK_GetPublic_MotionControlFB(0);
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, 30.0f),
+                "Pressure relief speed should be writable");
+    IEC_VAL(ph.EN) = true;
+    IEC_VAL(ph.EXECUTE) = true;
+    IEC_VAL(ph.AXISID) = 0;
+    IEC_VAL(ph.PRESSURE) = 100.0f;
+    IEC_VAL(ph.DURATION) = 1.0f;
+    IEC_VAL(ph.CONTINUOUSUPDATE) = true;
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 100.0f;
+    __mcl_cmd_PressureHandle(&ph);
+    publish_scans(200);
+
+    ASSERT_TRUE(fb->_lastCommandedFlow > expectedLimit,
+                "The current forward command should exceed the new flow cap");
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 5.0f;
+    IEC_VAL(ph.PRESSURE) = 0.0f;
+    fb->AXIS_REF.pressure = 30.0f;
+    __mcl_cmd_PressureHandle(&ph);
+    ASSERT_TRUE(!IEC_VAL(ph.ERROR), "PressureHandle should accept the reduced limit");
+    ASSERT_FLOAT_EQ(fb->_activeSegment.maxFlow, expectedLimit, 0.001f,
+                    "PressureHandle should update the active cap before reversal");
+    ASSERT_FLOAT_EQ(fb->DIRECT_SEGMENT.maxFlow, expectedLimit, 0.001f,
+                    "PressureHandle should persist the updated cap before reversal");
+    publish_scans(1);
+
+    ASSERT_TRUE(fb->_pressureController.previousOutput < 0.0f,
+                "The pressure controller should request reverse relief");
+    ASSERT_FLOAT_EQ(fb->_lastCommandedFlow, expectedLimit, 0.001f,
+                    "Reversal braking should use the new forward cap");
+    ASSERT_FLOAT_EQ(fb->PUMP_SPEED, expectedLimit * 20.0f, 0.02f,
+                    "The first reversal scan should stay forward at the new cap");
+    HYD_BOOL jumpedAcrossZero = false;
+    for (int cycle = 0; cycle < 100; ++cycle) {
+        HYD_REAL previousSpeed = fb->PUMP_SPEED;
+
+        publish_scans(1);
+        jumpedAcrossZero |= previousSpeed > 0.0f && fb->PUMP_SPEED < 0.0f;
+    }
+    ASSERT_TRUE(!jumpedAcrossZero, "Reversal should pass through zero before reversing");
+    ASSERT_FLOAT_EQ(fb->PUMP_SPEED, -30.0f, 0.02f,
+                    "The reverse output should use the configured relief speed");
 }
 
 int main(void) {
@@ -956,8 +1076,11 @@ int main(void) {
     test_read_status_reports_mechanism_state();
     test_pressure_handle_maps_percent_to_its_absolute_flow_limit();
     test_pressure_handle_rejects_invalid_flow_limit_percents();
+    test_pressure_handle_rejects_zero_pump_capability();
+    test_pressure_handle_uses_calibrated_pump_capability();
     test_pressure_handle_respects_the_lower_pump_flow_cap();
     test_pressure_handle_caps_feedforward_at_low_percentage();
+    test_pressure_handle_reversal_respects_lowered_percent();
 
     printf("IEC parameter FB tests: %d/%d passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

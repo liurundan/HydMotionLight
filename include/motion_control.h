@@ -561,6 +561,9 @@ HYD_BOOL HYD_MotionControlFB_ResolveMaxTemplateVelocity(
     HYD_REAL *flowLimit,
     HYD_DiagnosticCode *code);
 
+/* Effective pressure mode forward flow cap in L/min, or zero if unavailable. */
+HYD_REAL HYD_MotionControlFB_GetPressureModeMaxFlow(const HYD_MotionControlFB *fb);
+
 /* Resolve the pump calibration in use. Either output pointer may be NULL. */
 void HYD_MotionControlFB_GetEffectivePumpConfig(const HYD_MotionControlFB *fb,
                                                HYD_REAL *gain,

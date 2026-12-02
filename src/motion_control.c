@@ -64,6 +64,7 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
                                                 const HYD_MotionSegment* segment,
                                                 HYD_REAL elapsed,
                                                 HYD_REAL deltaTime,
+                                                HYD_REAL pressureOutputMax,
                                                 HYD_RampControllerOutput* rampOutput,
                                                 HYD_MotionPlannerOutput* plannerOutput,
                                                 HYD_PressureControllerOutput* pressureOutput,
@@ -202,21 +203,22 @@ static HYD_REAL HYD_GetPumpFlowLimit(const HYD_MotionControlFB *fb)
     return isfinite(flow) ? flow : 0.0f;
 }
 
-static HYD_REAL HYD_ResolvePressureOutputMax(const HYD_MotionControlFB* fb,
-                                              const HYD_MotionSegment* segment) {
-    HYD_REAL pumpFlowLimit;
-    HYD_REAL outputMax;
+HYD_REAL HYD_MotionControlFB_GetPressureModeMaxFlow(const HYD_MotionControlFB *fb)
+{
+    const double percent = HYD_PRESSURE_MODE_MAX_FLOW_PERCENT;
+    HYD_REAL modeMaxFlow;
 
-    if (segment == NULL) {
+    if (fb == NULL || !isfinite(percent) || percent <= 0.0f || percent > 100.0f) {
         return 0.0f;
     }
+    modeMaxFlow = HYD_GetPumpFlowLimit(fb) * (HYD_REAL)(percent / 100.0);
+    return isfinite(modeMaxFlow) && modeMaxFlow > 0.0f ? modeMaxFlow : 0.0f;
+}
 
-    outputMax = segment->maxFlow;
-    pumpFlowLimit = HYD_GetPumpFlowLimit(fb);
-    if (pumpFlowLimit > 0.0f && pumpFlowLimit < outputMax) {
-        outputMax = pumpFlowLimit;
-    }
-    return outputMax;
+static HYD_REAL HYD_ResolvePressureOutputMax(const HYD_MotionControlFB* fb,
+                                              const HYD_MotionSegment* segment) {
+    return HYD_MotionUtils_MinReal(segment->maxFlow,
+                                  HYD_MotionControlFB_GetPressureModeMaxFlow(fb));
 }
 
 static void HYD_ReportKinematicsRuntimeFault(
@@ -871,6 +873,21 @@ static void HYD_RestoreDirectContinuityState(HYD_MotionControlFB* fb,
     fb->_simFeedback.targetVelocity = state->simTargetVelocity;
     fb->_simFeedback.targetFlow = state->simTargetFlow;
     fb->_simFeedback.targetPressure = state->simTargetPressure;
+
+    if (fb->_activeSegment.mode == HYD_MODE_PRESSURE_CLOSED_LOOP) {
+        HYD_REAL maxFlow = HYD_ResolvePressureOutputMax(fb, &fb->_activeSegment);
+        HYD_REAL gain;
+
+        HYD_MotionControlFB_GetEffectivePumpConfig(fb, &gain, NULL);
+        if (fb->PUMP_SPEED > maxFlow * gain) {
+            fb->PUMP_SPEED = maxFlow * gain;
+            fb->STATE.commandedPumpSpeed = fb->PUMP_SPEED;
+            fb->_lastCommandedFlow = maxFlow;
+            fb->STATE.plannedFlow = maxFlow;
+            fb->_simFeedback.targetFlow = maxFlow;
+            fb->STATE.limitFlags |= HYD_LIMIT_FLAG_FLOW;
+        }
+    }
 }
 
 static HYD_REAL HYD_ResolveSegmentBrakingAccelerationForBlend(const HYD_MotionSegment* segment) {
@@ -1755,6 +1772,16 @@ static HYD_BOOL HYD_PrimeSegmentControllers(HYD_MotionControlFB* fb,
         return false;
     }
 
+    if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP &&
+        HYD_MotionControlFB_GetPressureModeMaxFlow(fb) <= 0.0f) {
+        HYD_StateReporter_ReportFault(fb,
+                        HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID,
+                        timestamp,
+                        segment,
+                        &fb->STATE.references);
+        return false;
+    }
+
     carriedPlannerState = fb->_plannerState;
     preserveMotionPlannerState = allowFlowCarryover &&
         HYD_IsPlannerMotionMode(fb->_previousSegmentMode) &&
@@ -2540,6 +2567,7 @@ static HYD_REAL HYD_GetPressureReliefFlow(const HYD_MotionControlFB* fb) {
  * with a configured Kq (parameter 37) and a non-RBF strategy only. */
 static HYD_BOOL HYD_ResolvePressureProfileLimits(const HYD_MotionControlFB* fb,
                                                  const HYD_MotionSegment* segment,
+                                                 HYD_REAL pressureOutputMax,
                                                  HYD_RampProfileLimits* limits) {
     HYD_REAL gain;
 
@@ -2554,7 +2582,7 @@ static HYD_BOOL HYD_ResolvePressureProfileLimits(const HYD_MotionControlFB* fb,
                                                   fb->_params.ksysBarPerRpm,
                                                   gain,
                                                   segment->targetPressure,
-                                                  HYD_ResolvePressureOutputMax(fb, segment),
+                                                  pressureOutputMax,
                                                   HYD_GetPressureReliefFlow(fb),
                                                   &limits->riseRate,
                                                   &limits->fallRate)) {
@@ -2570,6 +2598,7 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
                                                 const HYD_MotionSegment* segment,
                                                 HYD_REAL elapsed,
                                                 HYD_REAL deltaTime,
+                                                HYD_REAL pressureOutputMax,
                                                 HYD_RampControllerOutput* rampOutput,
                                                 HYD_MotionPlannerOutput* plannerOutput,
                                                 HYD_PressureControllerOutput* pressureOutput,
@@ -2631,7 +2660,7 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
             HYD_RampController_Init(&fb->_rampController, fb->AXIS_REF.pressure,
                                     fb->_rampController.lastTimestamp);
             if (segment->targetPressure < fb->AXIS_REF.pressure &&
-                HYD_ResolvePressureProfileLimits(fb, segment, &profileLimits)) {
+                HYD_ResolvePressureProfileLimits(fb, segment, pressureOutputMax, &profileLimits)) {
                 fb->_rampController.profileRate = -profileLimits.fallRate;
             }
         }
@@ -2639,7 +2668,7 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
         rampInput.targetPressure = segment->targetPressure;
         rampInput.rampRate = segment->pressureRampRate;
         rampInput.currentTime = controllerTime;
-        if (HYD_ResolvePressureProfileLimits(fb, segment, &profileLimits)) {
+        if (HYD_ResolvePressureProfileLimits(fb, segment, pressureOutputMax, &profileLimits)) {
             HYD_RampController_ExecuteProfiledWithDt(
                 &fb->_rampController, &rampInput, &profileLimits,
                 HYD_UseSimulationFixedStep(fb)
@@ -2660,7 +2689,7 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
         HYD_REAL pumpFlowLimit;
 
         memset(&pressureInput, 0, sizeof(pressureInput));
-        pressureInput.outputMax = HYD_ResolvePressureOutputMax(fb, segment);
+        pressureInput.outputMax = pressureOutputMax;
         pumpFlowLimit = HYD_GetPumpFlowLimit(fb);
         pressureInput.targetPressure = rampOutput->rampedPressure;
         pressureInput.measuredPressure = fb->AXIS_REF.pressure;
@@ -3410,6 +3439,7 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
     const HYD_MotionSegment* segment;
     HYD_REAL elapsed;
     HYD_REAL deltaTime;
+    HYD_REAL pressureOutputMax = 0.0f;
     HYD_TIME stopElapsed = 0.0f;
     HYD_REAL stopTimeMs = 0.0f;
     HYD_REAL decelMag = 0.0f;
@@ -3474,15 +3504,20 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
     {
         HYD_REAL effectiveGain, effectiveLimit;
         HYD_MotionControlFB_GetEffectivePumpConfig(fb, &effectiveGain, &effectiveLimit);
+        if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP) {
+            pressureOutputMax = HYD_ResolvePressureOutputMax(fb, segment);
+        }
         if (!HYD_PumpConverter_ValidateConfig(effectiveGain,
                                               effectiveLimit,
                                               &code) ||
             !HYD_RecipeValidator_ValidateSegment(segment,
                                                  fb->STATE.currentSegmentIndex,
                                                  &code,
-                                                 &fb->cylinderConfig)) {
+                                                 &fb->cylinderConfig) ||
+            (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP && pressureOutputMax <= 0.0f)) {
             HYD_StateReporter_ReportFault(fb,
-                            code,
+                            code != HYD_DIAG_CODE_NONE
+                                ? code : HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID,
                             fb->AXIS_REF.timestamp,
                             segment,
                             &fb->STATE.references);
@@ -3499,6 +3534,7 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
                                          segment,
                                          elapsed,
                                          deltaTime,
+                                         pressureOutputMax,
                                          &rampOutput,
                                          &plannerOutput,
                                          &pressureOutput,
@@ -3611,6 +3647,13 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
             HYD_PUMP_DEFAULT_ACCELERATION_RPM_PER_SECOND,
             HYD_PUMP_DEFAULT_DECELERATION_RPM_PER_SECOND,
             &pumpOutput);
+        /* Reversal slew can carry a positive command from the previous scan. */
+        if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP &&
+            pumpOutput.commandFlow > pressureOutputMax) {
+            pumpOutput.commandFlow = pressureOutputMax;
+            pumpOutput.pumpSpeed = pressureOutputMax * limiterInput.flowToPumpSpeedGain;
+            fb->STATE.limitFlags |= HYD_LIMIT_FLAG_FLOW;
+        }
     }
 
     plannerOutput.targetFlow = pumpOutput.commandFlow;
@@ -4325,6 +4368,14 @@ HYD_DirectStartResult HYD_MotionControlFB_StartDirectCommand(HYD_MotionControlFB
                                            timestamp,
                                            NULL,
                                            NULL);
+        return HYD_DIRECT_START_REJECTED;
+    }
+
+    if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP &&
+        HYD_MotionControlFB_GetPressureModeMaxFlow(fb) <= 0.0f) {
+        HYD_ReportDirectCommandDiagnostic(fb, segment,
+                                          HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID,
+                                          timestamp);
         return HYD_DIRECT_START_REJECTED;
     }
 
