@@ -1,6 +1,7 @@
 #include "common_types.h"
 #include "motion_control.h"
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -426,9 +427,16 @@ static void test_pump_calibration_activation_and_reset(void)
     assert_effective_pump(&fb, 20.0f, 1700.0f);
 
     /* Individually valid values may overflow the derived flow together. */
-    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_MAX_SPEED, 1e19f));
-    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_DISPLACEMENT, 1e30f));
-    assert_effective_pump(&fb, 20.0f, 1e19f);
+#if HYD_REAL_PRECISION_FLOAT
+    const HYD_REAL maxSpeed = FLT_MAX;
+#else
+    const HYD_REAL maxSpeed = DBL_MAX;
+#endif
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_MAX_SPEED, maxSpeed));
+    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_DISPLACEMENT, 2000.0f));
+    assert_effective_pump(&fb, 20.0f, maxSpeed);
+    assert(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PUMP_DISPLACEMENT, &value));
+    assert(value == 50.0f);
 }
 
 static void test_pump_calibration_requires_quiescent_axis(void)
