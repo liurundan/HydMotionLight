@@ -130,8 +130,8 @@ Init → [Retrieve → Publish] 循环 → Cleanup
 | `EN` | BOOL | IN | 使能（IEC 标准） |
 | `ENO` | BOOL | OUT | 使能输出 |
 | `USE_RECIPE` | BOOL | IN | `TRUE`=配方模式，`FALSE`=直接模式 |
-| `FLOW_TO_PUMPSPEED` | REAL | IN | 流量→泵速转换增益 |
-| `PUMPSPEED_LIMIT` | REAL | IN | 泵速上限 |
+| `FLOW_TO_PUMPSPEED` | REAL | IN | 流量→泵速转换增益 [rpm/(L/min)]，PLC 初值 20.0 |
+| `PUMPSPEED_LIMIT` | REAL | IN | 泵速上限 [rpm]，PLC 初值 1800.0 |
 | `USE_SIMULATION` | BOOL | IN | `TRUE`=启用内部仿真反馈 |
 | `AXISID` | SINT | OUT | 分配的轴 ID（后续 FB 引用此 ID） |
 | `BUSY` | BOOL | OUT | 创建中 |
@@ -149,8 +149,8 @@ axisId : SINT;
 // 代码
 fbCreateMotion(EN := TRUE,
                USE_RECIPE := TRUE,
-               FLOW_TO_PUMPSPEED := 0.2,
-               PUMPSPEED_LIMIT := 3000.0,
+               FLOW_TO_PUMPSPEED := 20.0,
+               PUMPSPEED_LIMIT := 1800.0,
                USE_SIMULATION := FALSE);
 
 IF fbCreateMotion.DONE THEN
@@ -162,6 +162,23 @@ END_IF
 - 每个 `CREATEMOTION` 分配一个 FB 实例，最大实例数由 `HYD_MAX_AXIS_MOTION` 配置
 - `DONE=TRUE` 后才能使用返回的 `AXISID` 进行后续操作
 - 仅调用一次，重复调用无效（`DONE` 已为 TRUE 时跳过）
+- PLC 未连接的泵引脚由 XML 预填 20.0 和 1800.0，对应 90 L/min。手写 C 调用把增益和转速同时置零（0/0）时，沿用库初始化的 20/1800。显式传入 20/0 则将泵速上限设为零，泵输出禁用。其余组合要求有限增益 > 0、有限转速 ≥ 0，非法配置报 `HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID`。
+
+**泵标定与生效顺序**
+
+每轴选用一套标定来源。建轴时可提供增益和转速上限。需要调整这对值时，可在停稳后用 `HYD_WriteParameter` 写 23/24。采用物理标定的机型在建轴完成后写齐 28/29/30，再发运动指令。
+
+| 参数号 | 参数 | 单位及取值 | 默认值或读回 |
+|--------|------|------------|--------------|
+| 23 | `HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN` | rpm/(L/min)，有限且 > 0 | 初始化为 20，读回生效增益 |
+| 24 | `HYD_PARAM_PUMP_SPEED_LIMIT` | rpm，有限且 ≥ 0 | 初始化为 1800，读回生效最高转速 |
+| 28 | `HYD_PARAM_PUMP_DISPLACEMENT` | mL/rev，有限且 > 0 | 初始 0，读回已写排量 |
+| 29 | `HYD_PARAM_PUMP_VOLUMETRIC_EFF` | 无量纲，有限且在 (0, 1] | 初始 0，读回已写效率 |
+| 30 | `HYD_PARAM_PUMP_MAX_SPEED` | rpm，有限且 > 0 | 初始 0，读回已写最高转速 |
+
+- 物理标定写齐并可推导出有限且为正的增益和流量时生效。增益为 `1000 / (排量 × 容积效率)`，泵能力 `Q泵 = 最高转速 × 排量 × 容积效率 / 1000`（L/min）。物理标定未齐时，`Q泵 = 生效最高转速 / 生效增益`。有效物理标定优先，此时 23/24 返回推导值，写入会被拒绝。
+- 用 `EXECUTE` 上升沿逐项写入并检查 `DONE`。写入仅在轴处于 `IDLE`、`READY`、`DONE` 或 `ABORTED`，且无活动段、停机过程或待执行命令时接受。软复位保留已写标定。可用 `HYD_ReadParameter` 核对生效值。
+- 多轴共泵时，各轴使用同一台泵的标定值。控制器从各指令的 `AXISID` 读取对应轴的标定，泵速仍由现有共泵规则仲裁。
 
 ---
 
@@ -555,12 +572,14 @@ Direct 模式下的压力闭环控制，支持保压和压力斜坡。
 | `ENO` | BOOL | OUT | 使能输出 |
 | `EXECUTE` | BOOL | IN | 上升沿触发 |
 | `AXISID` | SINT | IN | 轴 ID |
-| `PRESSURE` | REAL | IN | 目标压力 |
-| `PRESSURERAMPRATE` | REAL | IN | 压力斜坡速率 |
-| `DURATION` | REAL | IN | 持续时间（0=持续到手动停止） |
-| `FLOWLIMITPERCENT` | REAL | IN | 压力段最大流量限制，占基础上限 `HYD_PRESSURE_HANDLE_BASE_MAX_FLOW`（默认 100.0 L/min）的百分比；默认 100，有效范围 (0,100] |
+| `PRESSURE` | REAL | IN | 目标压力 [bar] |
+| `PRESSURERAMPRATE` | REAL | IN | 压力目标过渡时间 [ms]，0 使用默认 20 ms |
+| `DURATION` | REAL | IN | 持续时间 [s]，0 表示持续到手动停止 |
+| `CONTINUOUSUPDATE` | BOOL | IN | 允许更新当前活动命令的参数 |
+| `FLOWLIMITPERCENT` | REAL | IN | 压力模式允许的正向流量百分比，PLC 初值 100，有效范围 (0,100] |
 | `BUFFERMODE` | INT | IN | 缓冲模式 |
 | `INPRESSURE` | BOOL | OUT | 已达到目标压力 |
+| `DONE` | BOOL | OUT | 压力段已完成 |
 | `BUSY` | BOOL | OUT | 控制中 |
 | `ACTIVE` | BOOL | OUT | 控制激活 |
 | `COMMANDABORTED` | BOOL | OUT | 命令被取代 |
@@ -573,10 +592,10 @@ Direct 模式下的压力闭环控制，支持保压和压力斜坡。
 fbPressHandle(EN := TRUE,
               EXECUTE := holdPressStart,
               AXISID := axisId,
-              PRESSURE := 80.0,          // 目标压力 80MPa
-              PRESSURERAMPRATE := 50.0,   // 斜坡速率 50MPa/s
+              PRESSURE := 80.0,          // 目标压力 80 bar
+              PRESSURERAMPRATE := 50.0,   // 压力目标过渡时间 50 ms
               DURATION := 5.0,            // 保压 5 秒
-              FLOWLIMITPERCENT := 25.0,    // 最大 25.0 L/min，降低建压超调
+              FLOWLIMITPERCENT := 25.0,    // 默认泵和默认宏下，正向上限 22.5 L/min
               BUFFERMODE := 0);
 
 IF fbPressHandle.INPRESSURE THEN
@@ -599,12 +618,25 @@ fbPressHandle(EN := TRUE,
 
 **注意事项**
 - `DURATION > 0` → 时间结束条件，`DURATION = 0` → 手动结束条件
-- 内部默认 PI 压力控制器（Kp=0.5, Ki=0.1）
-- 压力容差默认 0.5MPa，超时保护 30s
-- 保压前馈流量默认 5.0 L/min；压力段唯一工艺流量上限为 `FLOWLIMITPERCENT * HYD_PRESSURE_HANDLE_BASE_MAX_FLOW / 100` L/min（基数默认 100.0 L/min，在 `include/hyd_config.h` §14B 修改，不随 `HYD_PARAM_MAX_FLOW` 或泵转速限值变化）
-- 实际正向流量还受泵能力（`PUMPSPEED_LIMIT / FLOW_TO_PUMPSPEED`）截断：例如 1700 rpm、20 rpm/(L/min) 时泵能力为 85 L/min，`FLOWLIMITPERCENT` 设 85 以上与设 100 效果相同
-- `FLOWLIMITPERCENT` 仅用于 PressureHandle，必须在 (0,100]；运行中配合 `CONTINUOUSUPDATE=TRUE` 可更新
-- `HYD_PARAM_MAX_FLOW` 继续用于配方、位置和速度段，不参与 PressureHandle
+- 默认压力控制器为 PI（Kp=0.55、Ki=0.08）。保压前馈流量取参数 26，默认 0 L/min。
+- [hyd_config.h](include/hyd_config.h) 中的 `HYD_PRESSURE_MODE_MAX_FLOW_PERCENT` 默认 100，可在机型构建中覆盖，有效范围 (0,100]。所有压力闭环段共用该模式比例，`Q模式 = Q泵 × (HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100)`。
+- `PressureHandle` 将 `Q指令 = Q模式 × (FLOWLIMITPERCENT / 100)` 换算为 L/min，写入段的 `maxFlow`。PLC 上的 100 表示用满模式允许流量。手写 C 调用须填入有效值，零初始化的百分比会报 `HYD_DIAG_CODE_COMMAND_NOT_ALLOWED`。模式上限无有效正值时（例如泵速上限为零），指令报 `HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID`。
+- 在运行中设置 `CONTINUOUSUPDATE=TRUE` 可用同一公式更新当前活动的 `PressureHandle` 命令。默认泵在默认模式下，20% 对应 18 L/min。改为 1700 rpm、增益 20 时，20% 对应 17 L/min。
+- 配方压力段的 `maxFlow` 和 `MoveProfile` 压力段的 `SETFLOW` 仍使用 L/min，正向上限取段的绝对上限与 `Q模式` 的较小值。参数 9（`HYD_PARAM_MAX_FLOW`）继续服务已有运动段。位置和速度段的限压 PI、参数 42（反向卸压泵速）和 Stop 沿用各自的控制规则。
+
+**从旧版迁移**
+
+仅改 PLC 指令时，先计算要保留的旧实际正向上限 `min(旧绝对基数 × 旧指令百分比 / 100, 旧泵能力)`，再计算 `新指令百分比 = 100 × 旧实际正向上限 / Q模式`。如果计算结果大于 100%，当前模式上限无法达到原流量。
+
+机型构建曾定义旧宏 `HYD_PRESSURE_HANDLE_BASE_MAX_FLOW` 时，移除该宏，可将新模式宏设为 `100 × 旧绝对基数 / Q泵`。该比例在 (0,100] 内时，可以在保持泵标定的前提下沿用原指令百分比。记录迁移前后的泵标定、旧基数或新模式宏、指令百分比及正向上限，供现场核对和回退。
+
+| 场景 | 旧基数 / 旧指令 | 新模式 / 新指令 | 正向上限 |
+|------|----------------|----------------|----------|
+| 横机泵：50 mL/rev、0.95、1700 rpm，能力 80.75 L/min | 100 L/min / 20% | 100% / 约 24.77% | 约 20 L/min |
+| 同一横机，旧机型定制基数 | 40.375 L/min / 40% | 50% / 40% | 16.15 L/min |
+| 同一横机，新模式宏设为 50% | 100 L/min / 60% | 50% / 需要约 148.61% | 原 60 L/min 无法达到，模式最多 40.375 L/min |
+| 泵能力为 120 L/min，保留新默认值 | 100 L/min / 100% | 100% / 100% | 从 100 升为 120 L/min |
+| 同一 120 L/min 泵，保留原上限 | 100 L/min / 100% | 100% / 约 83.33% | 约 100 L/min |
 
 ---
 
@@ -685,9 +717,7 @@ END_IF
 
 读取指定轴的当前控制器状态。
 
-其中 `MAXFLOW` 是由泵转速能力换算出的硬件流量能力；它不表示
-`HYD_PRESSUREHANDLE.FLOWLIMITPERCENT` 换算后的工艺上限。压力段实际正向
-输出上限取两者较小值。
+启用编译选项 `HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY=1` 时，`MAXFLOW` 为最近一次更新该诊断的控制周期计算的泵硬件流量能力（L/min）。默认构建禁用该遥测，始终返回 0。压力段的正向上限按第 4.8 节的模式和指令公式计算。
 
 **接口定义**
 
@@ -703,6 +733,7 @@ END_IF
 | `ERRORID` | WORD | OUT | 错误码 |
 | `STATE` | UINT | OUT | 控制器状态值（参见2.2节状态枚举） |
 | `PRESSURECONTROLLERAPPLIED` | INT | OUT | 当前生效的压力控制器类型（参见压力控制器枚举） |
+| `MAXFLOW` | REAL | OUT | 最近更新的泵硬件流量能力 [L/min]，默认构建输出 0 |
 
 压力控制器枚举值：`NONE=0`、`P=1`、`PI=2`、`PID=3`、`RBF_PID=4`、`RBF_PI=5`。
 通过 `HYD_WriteParameter` 设置 `PARAMETERNUMBER=25`（`HYD_PARAM_PRESSURE_CONTROLLER_TYPE`）选择算法；新值在下一次压力命令执行沿生效，当前活动压力段不会热切换。
@@ -805,7 +836,7 @@ HYD_Debug_SetValue(1U, controllerOutput);
 __HydMotion_framework_Init();
 
 fbCreateMotion(EN := TRUE, USE_RECIPE := FALSE,
-               FLOW_TO_PUMPSPEED := 0.2, PUMPSPEED_LIMIT := 3000.0,
+               FLOW_TO_PUMPSPEED := 20.0, PUMPSPEED_LIMIT := 1800.0,
                USE_SIMULATION := FALSE);
 // 获取 axisId
 
@@ -834,7 +865,7 @@ CASE step OF
   2: // 高压锁模
      fbPressHandle(EXECUTE := TRUE, PRESSURE := 120.0,
                    PRESSURERAMPRATE := 100.0, DURATION := 0,
-                   FLOWLIMITPERCENT := 100.0, ...);
+                   FLOWLIMITPERCENT := 100.0, ...);  // 默认泵和默认宏下，上限 90 L/min
      IF fbPressHandle.INPRESSURE THEN step := 3; END_IF
 
   3: // 注射
@@ -845,7 +876,7 @@ CASE step OF
   4: // 保压
      fbPressHandle(EXECUTE := TRUE, PRESSURE := 80.0,
                    PRESSURERAMPRATE := 50.0, DURATION := 5.0,
-                   FLOWLIMITPERCENT := 25.0, ...);
+                   FLOWLIMITPERCENT := 25.0, ...);  // 默认泵和默认宏下，上限 22.5 L/min
      IF fbPressHandle.DONE THEN step := 5; END_IF
 
   5: // 开模

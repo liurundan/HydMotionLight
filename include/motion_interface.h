@@ -359,7 +359,8 @@ typedef struct {
   /* Pressure target transition time in milliseconds, zero defaults to 20 milliseconds. */
   __DECLARE_VAR(REAL,PRESSURERAMPRATE)
   __DECLARE_VAR(REAL,DURATION)
-  /* Percentage of the pressure mode forward flow cap, in (0,100], default 100. */
+  /* Percentage of the pressure mode forward flow cap, in (0,100]. IEC initial
+   * value 100 uses the whole mode cap. Native C callers set it explicitly. */
   __DECLARE_VAR(REAL,FLOWLIMITPERCENT)
   __DECLARE_VAR(INT,BUFFERMODE)
   __DECLARE_VAR(BOOL,INPRESSURE)
@@ -386,6 +387,9 @@ typedef struct {
   __DECLARE_VAR(BOOL,EN)
   __DECLARE_VAR(BOOL,ENO)
   __DECLARE_VAR(BOOL,USE_RECIPE)
+  /* Pump gain [rpm/(L/min)] and speed limit [rpm]. IEC initial values: 20/1800.
+   * Native C 0/0 uses those library defaults. Positive gain with zero speed
+   * limit disables output. Complete valid physical calibration takes precedence. */
   __DECLARE_VAR(REAL,FLOW_TO_PUMPSPEED)
   __DECLARE_VAR(REAL,PUMPSPEED_LIMIT)
   __DECLARE_VAR(BOOL,USE_SIMULATION)
@@ -583,6 +587,8 @@ typedef struct {
   __DECLARE_VAR(REAL,VELOCITYRATIO)
   __DECLARE_VAR(WORD,MECHANISMCONFIGVERSION)
   __DECLARE_VAR(REAL,REQUESTEDFLOW)
+  /* Pump hardware capacity [L/min] from the last applicable control cycle with
+   * HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY enabled. Zero in the default build. */
   __DECLARE_VAR(REAL,MAXFLOW)
   __DECLARE_VAR(REAL,MAXTEMPLATEVELOCITY)
   __DECLARE_VAR(REAL,EFFECTIVECYLINDERGAIN)

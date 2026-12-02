@@ -268,10 +268,10 @@ typedef struct {
     HYD_MotionSegment RECIPE[HYD_MAX_SEGMENTS];
     HYD_MotionSegment DIRECT_SEGMENT;
 
-    /* Pump physical parameters. When valid (displacement > 0 and volumetricEfficiency > 0),
-     * the library derives flowToPumpSpeedGain and pumpSpeedLimit from these instead of
-     * using the legacy FLOW_TO_PUMP_SPEED_GAIN / PUMP_SPEED_LIMIT fields.
-     * Zero-initialized after Init() = inactive (legacy fields used). */
+    /* Pump physical calibration takes precedence when displacement and maximum
+     * speed are finite and positive, efficiency is in (0,1], and the derived
+     * gain and flow are finite and positive. Otherwise the library uses
+     * FLOW_TO_PUMP_SPEED_GAIN and PUMP_SPEED_LIMIT. Init() clears the calibration. */
     HYD_PumpConfig pumpConfig;
 
     /* Cylinder physical parameters. When the current direction has a configured

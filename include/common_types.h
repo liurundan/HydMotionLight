@@ -586,13 +586,13 @@ typedef enum {
     HYD_PARAM_VELOCITY_KP,
     HYD_PARAM_VELOCITY_DEADBAND,
     HYD_PARAM_VELOCITY_CORRECTION_LIMIT,
-    HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN,
-    HYD_PARAM_PUMP_SPEED_LIMIT,
+    HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN,  /* rpm/(L/min); reads effective gain */
+    HYD_PARAM_PUMP_SPEED_LIMIT,         /* rpm; reads effective maximum speed */
     HYD_PARAM_PRESSURE_CONTROLLER_TYPE,
     HYD_PARAM_DEFAULT_TARGET_FLOW,
     HYD_PARAM_USE_SIMULATION,
     HYD_PARAM_PUMP_DISPLACEMENT,        /* mL/rev */
-    HYD_PARAM_PUMP_VOLUMETRIC_EFF,      /* 0~1 */
+    HYD_PARAM_PUMP_VOLUMETRIC_EFF,      /* (0,1] */
     HYD_PARAM_PUMP_MAX_SPEED,           /* rpm */
     HYD_PARAM_CYLINDER_AREA_EXTEND,     /* mm² */
     HYD_PARAM_CYLINDER_AREA_RETRACT,    /* mm² */
@@ -652,11 +652,12 @@ typedef struct {
 /* ============================================================================
  * 泵物理参数配置
  * 用于从物理参数自动推导 flowToPumpSpeedGain 和 pumpSpeedLimit
- * 当 displacementMlRev > 0 时视为有效配置
+ * 有效配置要求排量和最高转速均为有限正数、容积效率在 (0,1]，
+ * 且可推导出有限且为正的增益和流量
  * ============================================================================ */
 typedef struct {
     HYD_REAL displacementMlRev;     /* 泵排量 [mL/rev] */
-    HYD_REAL volumetricEfficiency;  /* 容积效率 [0~1], 典型 0.90~0.95 */
+    HYD_REAL volumetricEfficiency;  /* 容积效率 (0,1], 典型 0.90~0.95 */
     HYD_REAL maxSpeedRpm;           /* 泵最高转速 [rpm] */
 } HYD_PumpConfig;
 
