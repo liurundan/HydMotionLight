@@ -245,6 +245,11 @@ target_link_libraries(benchmark_performance PRIVATE HydroMotionLib)
 # performance benchmarks should be run in a separate, non-blocking CI job
 # to avoid flakiness in the main test suite.
 
+add_executable(pressure_replay tests/pressure_replay.c)
+target_link_libraries(pressure_replay PRIVATE HydroMotionLib)
+# pressure_replay is an offline tool (VOFA recording -> IEC chain -> PUMP_SPEED),
+# intentionally NOT registered with add_test(). See docs/2026-11-30-inject-pressure-pi-tuning.md.
+
 enable_testing()
 add_test(NAME test_motion_planner_time_ramp COMMAND test_motion_planner_time_ramp)
 add_test(NAME test_motion_time_contract COMMAND test_motion_time_contract)
