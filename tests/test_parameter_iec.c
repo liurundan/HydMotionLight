@@ -36,6 +36,122 @@ static void ensure_axis_allocated(void) {
     __mcl_cmd_CreateMotion(&cm);
 }
 
+static void assert_pump_parameters(const HYD_MotionControlFB *fb,
+                                   HYD_REAL expected_gain, HYD_REAL expected_speed)
+{
+    HYD_REAL value = 0.0f;
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(fb, HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN, &value),
+                "pump gain should be readable");
+    ASSERT_FLOAT_EQ(value, expected_gain, 0.001f, "effective pump gain");
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(fb, HYD_PARAM_PUMP_SPEED_LIMIT, &value),
+                "pump speed should be readable");
+    ASSERT_FLOAT_EQ(value, expected_speed, 0.001f, "effective pump speed");
+}
+
+static void create_until_terminal(HYD_CREATEMOTION *cm)
+{
+    for (unsigned int scan = 0; scan < 128 && !IEC_VAL(cm->DONE) && !IEC_VAL(cm->ERROR); ++scan) {
+        __mcl_cmd_CreateMotion(cm);
+    }
+}
+
+static void test_create_pump_configuration(void)
+{
+    const HYD_MechanismType mechanisms[] = {
+        HYD_MECHANISM_DIRECT, HYD_MECHANISM_FIVE_POINT_TOGGLE
+    };
+    const struct {
+        HYD_REAL gain;
+        HYD_REAL speed;
+        HYD_REAL expected_speed;
+        HYD_BOOL valid;
+    } cases[] = {
+        {20.0f, 1700.0f, 1700.0f, true},
+        {0.0f, 0.0f, 1800.0f, true},
+        {20.0f, 0.0f, 0.0f, true},
+        {0.0f, 1700.0f, 0.0f, false},
+        {NAN, 1700.0f, 0.0f, false},
+        {20.0f, -1.0f, 0.0f, false},
+        {20.0f, INFINITY, 0.0f, false}
+    };
+
+    for (size_t m = 0; m < sizeof(mechanisms) / sizeof(mechanisms[0]); ++m) {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            HYD_CREATEMOTION cm = {0};
+            HYD_MotionControlFB *fb;
+            __HydMotion_framework_Init();
+            IEC_VAL(cm.MECHANISM_TYPE) = mechanisms[m];
+            IEC_VAL(cm.FLOW_TO_PUMPSPEED) = cases[i].gain;
+            IEC_VAL(cm.PUMPSPEED_LIMIT) = cases[i].speed;
+
+            create_until_terminal(&cm);
+
+            if (!cases[i].valid) {
+                ASSERT_TRUE(IEC_VAL(cm.ERROR) &&
+                            IEC_VAL(cm.ERRORID) == HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID,
+                            "invalid pump inputs should fail creation");
+                if (IEC_VAL(cm.ERROR)) {
+                    memset(&cm, 0, sizeof(cm));
+                    IEC_VAL(cm.MECHANISM_TYPE) = mechanisms[m];
+                    create_until_terminal(&cm);
+                    ASSERT_TRUE(IEC_VAL(cm.DONE) && IEC_VAL(cm.AXISID) == 0,
+                                "failed creation should release its reservation");
+                }
+                continue;
+            }
+            ASSERT_TRUE(IEC_VAL(cm.DONE), "axis creation should succeed");
+            if (!IEC_VAL(cm.DONE)) continue;
+            fb = __MK_GetPublic_MotionControlFB(IEC_VAL(cm.AXISID));
+            ASSERT_TRUE(fb != NULL, "created axis should be available");
+            if (fb == NULL) continue;
+
+            assert_pump_parameters(fb, 20.0f, cases[i].expected_speed);
+            ASSERT_FLOAT_EQ(fb->PUMP_SPEED_LIMIT, cases[i].expected_speed, 0.001f,
+                            "created axis runtime speed limit");
+            HYD_MotionControlFB_SoftReset(fb);
+            assert_pump_parameters(fb, 20.0f, cases[i].expected_speed);
+            ASSERT_FLOAT_EQ(fb->PUMP_SPEED_LIMIT, cases[i].expected_speed, 0.001f,
+                            "soft reset retains the runtime speed limit");
+        }
+    }
+}
+
+static void test_iec_pump_calibration_write_order(void)
+{
+    const int parameters[] = { HYD_PARAM_PUMP_DISPLACEMENT,
+                               HYD_PARAM_PUMP_MAX_SPEED,
+                               HYD_PARAM_PUMP_VOLUMETRIC_EFF,
+                               HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN,
+                               HYD_PARAM_PUMP_SPEED_LIMIT };
+    const HYD_REAL values[] = {50.0f, 1700.0f, 0.95f, 25.0f, 1400.0f};
+    HYD_MotionControlFB *fb;
+
+    __HydMotion_framework_Init();
+    ensure_axis_allocated();
+    fb = __MK_GetPublic_MotionControlFB(0);
+    ASSERT_TRUE(fb != NULL, "created axis should be available");
+    if (fb == NULL) return;
+
+    for (size_t i = 0; i < sizeof(parameters) / sizeof(parameters[0]); ++i) {
+        HYD_WRITEPARAMETER wp = {0};
+        IEC_VAL(wp.PARAMETERNUMBER) = parameters[i];
+        IEC_VAL(wp.VALUE) = values[i];
+        IEC_VAL(wp.EXECUTE) = true;
+        __mcl_cmd_WriteParameter(&wp);
+
+        if (i < 3) {
+            ASSERT_TRUE(IEC_VAL(wp.DONE) && !IEC_VAL(wp.ERROR),
+                        "physical calibration field should be writable");
+        } else {
+            ASSERT_TRUE(IEC_VAL(wp.ERROR) && !IEC_VAL(wp.DONE) &&
+                        IEC_VAL(wp.ERRORID) == HYD_DIAG_CODE_SEGMENT_INVALID,
+                        "IEC should reject legacy writes with a calibrated pump");
+        }
+        assert_pump_parameters(fb, i < 2 ? 20.0f : 1000.0f / 47.5f,
+                               i < 2 ? 1800.0f : 1700.0f);
+    }
+}
+
 /* Test: ReadParameter works through IEC FB */
 static void test_read_parameter_iec(void) {
     __HydMotion_framework_Init();
@@ -826,6 +942,8 @@ static void test_pressure_handle_caps_feedforward_at_low_percentage(void) {
 }
 
 int main(void) {
+    test_create_pump_configuration();
+    test_iec_pump_calibration_write_order();
     test_read_parameter_iec();
     test_write_then_read_iec();
     test_ksys_write_then_read_iec();

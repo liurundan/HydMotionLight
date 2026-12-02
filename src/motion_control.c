@@ -164,22 +164,42 @@ static HYD_DiagnosticCode HYD_ToggleErrorToRuntimeDiagnostic(
         : HYD_DIAG_CODE_KINEMATICS_RUNTIME_INVALID;
 }
 
+void HYD_MotionControlFB_GetEffectivePumpConfig(const HYD_MotionControlFB *fb,
+                                               HYD_REAL *gain,
+                                               HYD_REAL *speedLimit)
+{
+    HYD_REAL effectiveGain = 0.0f;
+    HYD_REAL effectiveSpeedLimit = 0.0f;
+
+    if (fb != NULL) {
+        if (HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
+            effectiveGain = HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig);
+            effectiveSpeedLimit = HYD_PumpConfig_GetSpeedLimit(&fb->pumpConfig);
+        } else {
+            effectiveGain = fb->FLOW_TO_PUMP_SPEED_GAIN;
+            effectiveSpeedLimit = fb->PUMP_SPEED_LIMIT;
+        }
+    }
+    if (gain != NULL) {
+        *gain = effectiveGain;
+    }
+    if (speedLimit != NULL) {
+        *speedLimit = effectiveSpeedLimit;
+    }
+}
+
 static HYD_REAL HYD_GetPumpFlowLimit(const HYD_MotionControlFB *fb)
 {
     HYD_REAL gain;
-    HYD_REAL speed_limit;
+    HYD_REAL speedLimit;
+    HYD_REAL flow;
 
-    if (fb == NULL) {
+    HYD_MotionControlFB_GetEffectivePumpConfig(fb, &gain, &speedLimit);
+    if (!HYD_PumpConverter_ValidateConfig(gain, speedLimit, NULL)) {
         return 0.0f;
     }
-    if (HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
-        gain = HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig);
-        speed_limit = HYD_PumpConfig_GetSpeedLimit(&fb->pumpConfig);
-    } else {
-        gain = fb->FLOW_TO_PUMP_SPEED_GAIN;
-        speed_limit = fb->PUMP_SPEED_LIMIT;
-    }
-    return (gain > 0.0f && speed_limit >= 0.0f) ? speed_limit / gain : 0.0f;
+    flow = speedLimit / gain;
+    return isfinite(flow) ? flow : 0.0f;
 }
 
 static HYD_REAL HYD_ResolvePressureOutputMax(const HYD_MotionControlFB* fb,
@@ -735,13 +755,7 @@ static HYD_REAL HYD_ResolveContinuityPumpSpeed(const HYD_MotionControlFB* fb,
         return 0.0f;
     }
 
-    if (HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
-        effectiveGain = HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig);
-        effectiveLimit = HYD_PumpConfig_GetSpeedLimit(&fb->pumpConfig);
-    } else {
-        effectiveGain = fb->FLOW_TO_PUMP_SPEED_GAIN;
-        effectiveLimit = fb->PUMP_SPEED_LIMIT;
-    }
+    HYD_MotionControlFB_GetEffectivePumpConfig(fb, &effectiveGain, &effectiveLimit);
 
     return HYD_ClampReal(flowMagnitude * effectiveGain, 0.0f, effectiveLimit);
 }
@@ -2516,9 +2530,7 @@ static HYD_REAL HYD_GetPressureReliefFlow(const HYD_MotionControlFB* fb) {
     HYD_REAL gain;
 
     if (fb->_params.pressureReliefSpeedRpm > 0.0f) {
-        gain = HYD_PumpConfig_IsValid(&fb->pumpConfig)
-            ? HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig)
-            : fb->FLOW_TO_PUMP_SPEED_GAIN;
+        HYD_MotionControlFB_GetEffectivePumpConfig(fb, &gain, NULL);
         return (gain > 0.0f) ? -fb->_params.pressureReliefSpeedRpm / gain : 0.0f;
     }
     return -HYD_GetPumpFlowLimit(fb) * HYD_PRESSURE_RELIEF_SPEED_RATIO;
@@ -2537,9 +2549,7 @@ static HYD_BOOL HYD_ResolvePressureProfileLimits(const HYD_MotionControlFB* fb,
         segment->pressureController == HYD_PRESSURE_CONTROLLER_RBF_PI) {
         return false;
     }
-    gain = HYD_PumpConfig_IsValid(&fb->pumpConfig)
-        ? HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig)
-        : fb->FLOW_TO_PUMP_SPEED_GAIN;
+    HYD_MotionControlFB_GetEffectivePumpConfig(fb, &gain, NULL);
     if (!HYD_PressureController_ResolveRateLimits(fb->_params.kqBarPerSecRpm,
                                                   fb->_params.ksysBarPerRpm,
                                                   gain,
@@ -2662,13 +2672,8 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
          * complete configured pump capability; the controller will set this
          * to zero when reverse relief is not currently allowed. */
         pressureInput.outputMin = HYD_GetPressureReliefFlow(fb);
-        if (HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
-            pressureInput.flowToPumpSpeedGain = HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig);
-            pressureInput.pumpSpeedLimit = HYD_PumpConfig_GetSpeedLimit(&fb->pumpConfig);
-        } else {
-            pressureInput.flowToPumpSpeedGain = fb->FLOW_TO_PUMP_SPEED_GAIN;
-            pressureInput.pumpSpeedLimit = fb->PUMP_SPEED_LIMIT;
-        }
+        HYD_MotionControlFB_GetEffectivePumpConfig(fb, &pressureInput.flowToPumpSpeedGain,
+                                                   &pressureInput.pumpSpeedLimit);
         pressureInput.systemGainBarPerRpm = fb->_params.ksysBarPerRpm;
         HYD_MotionControl_GetPumpFeedback(&pressureInput.pumpFeedback);
         pressureInput.targetPressureRate = rampOutput->rampedPressureRate;
@@ -2890,13 +2895,8 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
     if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP) {
         pumpInput.minimumFlow = pressureOutput->effectiveOutputMin;
     }
-    if (HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
-        pumpInput.flowToPumpSpeedGain = HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig);
-        pumpInput.pumpSpeedLimit = HYD_PumpConfig_GetSpeedLimit(&fb->pumpConfig);
-    } else {
-        pumpInput.flowToPumpSpeedGain = fb->FLOW_TO_PUMP_SPEED_GAIN;
-        pumpInput.pumpSpeedLimit = fb->PUMP_SPEED_LIMIT;
-    }
+    HYD_MotionControlFB_GetEffectivePumpConfig(fb, &pumpInput.flowToPumpSpeedGain,
+                                               &pumpInput.pumpSpeedLimit);
     pumpInput.direction = plannerOutput->direction;
     HYD_PumpConverter_Execute(&pumpInput, pumpOutput);
 #if HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY
@@ -3473,13 +3473,7 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
 
     {
         HYD_REAL effectiveGain, effectiveLimit;
-        if (HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
-            effectiveGain = HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig);
-            effectiveLimit = HYD_PumpConfig_GetSpeedLimit(&fb->pumpConfig);
-        } else {
-            effectiveGain = fb->FLOW_TO_PUMP_SPEED_GAIN;
-            effectiveLimit = fb->PUMP_SPEED_LIMIT;
-        }
+        HYD_MotionControlFB_GetEffectivePumpConfig(fb, &effectiveGain, &effectiveLimit);
         if (!HYD_PumpConverter_ValidateConfig(effectiveGain,
                                               effectiveLimit,
                                               &code) ||
@@ -3530,13 +3524,8 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
     limiterInput.requestedPumpSpeed = pumpOutput.pumpSpeed;
     limiterInput.minimumFlow = (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP)
         ? pressureOutput.effectiveOutputMin : 0.0;
-    if (HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
-        limiterInput.flowToPumpSpeedGain = HYD_PumpConfig_GetFlowToSpeedGain(&fb->pumpConfig);
-        limiterInput.pumpSpeedLimit = HYD_PumpConfig_GetSpeedLimit(&fb->pumpConfig);
-    } else {
-        limiterInput.flowToPumpSpeedGain = fb->FLOW_TO_PUMP_SPEED_GAIN;
-        limiterInput.pumpSpeedLimit = fb->PUMP_SPEED_LIMIT;
-    }
+    HYD_MotionControlFB_GetEffectivePumpConfig(fb, &limiterInput.flowToPumpSpeedGain,
+                                               &limiterInput.pumpSpeedLimit);
     limiterInput.protectionAction = fb->DIAGNOSTIC.protectionAction;
     limiterInput.derateRatio = HYD_Segment_GetDerateRatio(segment);
 
@@ -4107,8 +4096,6 @@ void HYD_MotionControlFB_SoftReset(HYD_MotionControlFB* fb) {
     HYD_UINT savedRecipeSize;
     HYD_MotionSegment savedDirectSegment;
     HYD_BOOL savedDirectSegmentValid;
-    HYD_REAL savedFlowToPumpSpeedGain;
-    HYD_REAL savedPumpSpeedLimit;
     HYD_REAL savedPressureLimit;
     HYD_PumpConfig savedPumpConfig;
     HYD_CylinderConfig savedCylinderConfig;
@@ -4136,8 +4123,6 @@ void HYD_MotionControlFB_SoftReset(HYD_MotionControlFB* fb) {
     savedRecipeSize = fb->RECIPE_SIZE;
     savedDirectSegment = fb->DIRECT_SEGMENT;
     savedDirectSegmentValid = fb->DIRECT_SEGMENT_VALID;
-    savedFlowToPumpSpeedGain = fb->FLOW_TO_PUMP_SPEED_GAIN;
-    savedPumpSpeedLimit = fb->PUMP_SPEED_LIMIT;
     savedPressureLimit = fb->PRESSURE_LIMIT;
     savedPumpConfig = fb->pumpConfig;
     savedCylinderConfig = fb->cylinderConfig;
@@ -4146,6 +4131,8 @@ void HYD_MotionControlFB_SoftReset(HYD_MotionControlFB* fb) {
     savedSimulationCycleTime = fb->_simulationCycleTime;
     savedUseFixedCycleTime = fb->_useFixedCycleTime;
     savedParams = fb->_params;
+    savedParams.flowToPumpSpeedGain = fb->FLOW_TO_PUMP_SPEED_GAIN;
+    savedParams.pumpSpeedLimit = fb->PUMP_SPEED_LIMIT;
     savedPressureCriteria = fb->_pressureCriteria;
     savedPressureCeilingCriteria = fb->_pressureCeilingCriteria;
     savedFlowCriteria = fb->_flowCriteria;
@@ -4170,8 +4157,6 @@ void HYD_MotionControlFB_SoftReset(HYD_MotionControlFB* fb) {
     fb->RECIPE_SIZE = savedRecipeSize;
     fb->DIRECT_SEGMENT = savedDirectSegment;
     fb->DIRECT_SEGMENT_VALID = savedDirectSegmentValid;
-    fb->FLOW_TO_PUMP_SPEED_GAIN = savedFlowToPumpSpeedGain;
-    fb->PUMP_SPEED_LIMIT = savedPumpSpeedLimit;
     fb->PRESSURE_LIMIT = savedPressureLimit;
     fb->pumpConfig = savedPumpConfig;
     fb->cylinderConfig = savedCylinderConfig;
@@ -4686,8 +4671,12 @@ HYD_BOOL HYD_MotionControlFB_ReadParameter(const HYD_MotionControlFB* fb, int pa
         case HYD_PARAM_VELOCITY_KP:                    *value = fb->_params.velocityKp; break;
         case HYD_PARAM_VELOCITY_DEADBAND:              *value = fb->_params.velocityDeadband; break;
         case HYD_PARAM_VELOCITY_CORRECTION_LIMIT:      *value = fb->_params.velocityCorrectionLimit; break;
-        case HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN:        *value = fb->_params.flowToPumpSpeedGain; break;
-        case HYD_PARAM_PUMP_SPEED_LIMIT:               *value = fb->_params.pumpSpeedLimit; break;
+        case HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN:
+            HYD_MotionControlFB_GetEffectivePumpConfig(fb, value, NULL);
+            break;
+        case HYD_PARAM_PUMP_SPEED_LIMIT:
+            HYD_MotionControlFB_GetEffectivePumpConfig(fb, NULL, value);
+            break;
         case HYD_PARAM_PRESSURE_CONTROLLER_TYPE:       *value = fb->_params.pressureControllerType; break;
         case HYD_PARAM_DEFAULT_TARGET_FLOW:            *value = fb->_params.defaultTargetFlow; break;
         case HYD_PARAM_PUMP_DISPLACEMENT:              *value = fb->pumpConfig.displacementMlRev; break;
@@ -4707,6 +4696,69 @@ HYD_BOOL HYD_MotionControlFB_ReadParameter(const HYD_MotionControlFB* fb, int pa
         case HYD_PARAM_PRESSURE_RELIEF_SPEED:          *value = fb->_params.pressureReliefSpeedRpm; break;
         default: return false;
     }
+    return true;
+}
+
+static HYD_BOOL HYD_CanWritePumpCalibration(const HYD_MotionControlFB *fb)
+{
+    return !fb->STATE.active && !fb->_isStopping && !fb->_directPendingValid &&
+        fb->_pendingCommand == HYD_CMD_NONE &&
+        (fb->FB_STATE == HYD_FB_STATE_IDLE || fb->FB_STATE == HYD_FB_STATE_READY ||
+         fb->FB_STATE == HYD_FB_STATE_DONE || fb->FB_STATE == HYD_FB_STATE_ABORTED);
+}
+
+static HYD_BOOL HYD_WritePumpCalibration(HYD_MotionControlFB *fb,
+                                        HYD_ParameterNumber parameter,
+                                        HYD_REAL value)
+{
+    HYD_PumpConfig candidate = fb->pumpConfig;
+
+    if (!HYD_CanWritePumpCalibration(fb) || !isfinite(value)) {
+        return false;
+    }
+
+    switch (parameter) {
+        case HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN:
+            if (value <= 0.0f || HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
+                return false;
+            }
+            fb->_params.flowToPumpSpeedGain = value;
+            fb->FLOW_TO_PUMP_SPEED_GAIN = value;
+            return true;
+        case HYD_PARAM_PUMP_SPEED_LIMIT:
+            if (value < 0.0f || HYD_PumpConfig_IsValid(&fb->pumpConfig)) {
+                return false;
+            }
+            fb->_params.pumpSpeedLimit = value;
+            fb->PUMP_SPEED_LIMIT = value;
+            return true;
+        case HYD_PARAM_PUMP_DISPLACEMENT:
+            if (value <= 0.0f) {
+                return false;
+            }
+            candidate.displacementMlRev = value;
+            break;
+        case HYD_PARAM_PUMP_VOLUMETRIC_EFF:
+            if (value <= 0.0f || value > 1.0f) {
+                return false;
+            }
+            candidate.volumetricEfficiency = value;
+            break;
+        case HYD_PARAM_PUMP_MAX_SPEED:
+            if (value <= 0.0f) {
+                return false;
+            }
+            candidate.maxSpeedRpm = value;
+            break;
+        default:
+            return false;
+    }
+
+    if (candidate.displacementMlRev != 0.0f && candidate.volumetricEfficiency != 0.0f &&
+        candidate.maxSpeedRpm != 0.0f && !HYD_PumpConfig_IsValid(&candidate)) {
+        return false;
+    }
+    fb->pumpConfig = candidate;
     return true;
 }
 
@@ -4759,21 +4811,16 @@ HYD_BOOL HYD_MotionControlFB_WriteParameter(HYD_MotionControlFB* fb, int paramNu
         case HYD_PARAM_VELOCITY_DEADBAND:              fb->_params.velocityDeadband = value; break;
         case HYD_PARAM_VELOCITY_CORRECTION_LIMIT:      fb->_params.velocityCorrectionLimit = value; break;
         case HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN:
-            fb->_params.flowToPumpSpeedGain = value;
-            fb->FLOW_TO_PUMP_SPEED_GAIN = value;
-            break;
         case HYD_PARAM_PUMP_SPEED_LIMIT:
-            fb->_params.pumpSpeedLimit = value;
-            fb->PUMP_SPEED_LIMIT = value;
-            break;
+        case HYD_PARAM_PUMP_DISPLACEMENT:
+        case HYD_PARAM_PUMP_VOLUMETRIC_EFF:
+        case HYD_PARAM_PUMP_MAX_SPEED:
+            return HYD_WritePumpCalibration(fb, (HYD_ParameterNumber)paramNumber, value);
         case HYD_PARAM_PRESSURE_CONTROLLER_TYPE:
             if (!HYD_IsValidPressureControllerParameter(value)) return false;
             fb->_params.pressureControllerType = value;
             break;
         case HYD_PARAM_DEFAULT_TARGET_FLOW:            fb->_params.defaultTargetFlow = value; break;
-        case HYD_PARAM_PUMP_DISPLACEMENT:              fb->pumpConfig.displacementMlRev = value; break;
-        case HYD_PARAM_PUMP_VOLUMETRIC_EFF:            fb->pumpConfig.volumetricEfficiency = value; break;
-        case HYD_PARAM_PUMP_MAX_SPEED:                 fb->pumpConfig.maxSpeedRpm = value; break;
         case HYD_PARAM_CYLINDER_AREA_EXTEND:           fb->cylinderConfig.areaExtendMm2 = value; break;
         case HYD_PARAM_CYLINDER_AREA_RETRACT:          fb->cylinderConfig.areaRetractMm2 = value; break;
         case HYD_PARAM_CYLINDER_STROKE:                fb->cylinderConfig.strokeMm = value; break;

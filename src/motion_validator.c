@@ -71,6 +71,8 @@ static HYD_BOOL HYD_MotionValidator_ValidateStartRequestWithAxisRef(
     HYD_DiagnosticCode* code) {
     const HYD_MotionSegment* segment;
     size_t resolvedSegmentIndex;
+    HYD_REAL gain;
+    HYD_REAL speedLimit;
 
     if (fb == NULL) {
         return false;
@@ -92,9 +94,8 @@ static HYD_BOOL HYD_MotionValidator_ValidateStartRequestWithAxisRef(
         return false;
     }
 
-    return HYD_PumpConverter_ValidateConfig(fb->FLOW_TO_PUMP_SPEED_GAIN,
-                                            fb->PUMP_SPEED_LIMIT,
-                                            code) &&
+    HYD_MotionControlFB_GetEffectivePumpConfig(fb, &gain, &speedLimit);
+    return HYD_PumpConverter_ValidateConfig(gain, speedLimit, code) &&
         HYD_RecipeValidator_ValidateSegment(segment,
                                             resolvedSegmentIndex,
                                             code,

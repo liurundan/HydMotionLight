@@ -561,6 +561,11 @@ HYD_BOOL HYD_MotionControlFB_ResolveMaxTemplateVelocity(
     HYD_REAL *flowLimit,
     HYD_DiagnosticCode *code);
 
+/* Resolve the pump calibration in use. Either output pointer may be NULL. */
+void HYD_MotionControlFB_GetEffectivePumpConfig(const HYD_MotionControlFB *fb,
+                                               HYD_REAL *gain,
+                                               HYD_REAL *speedLimit);
+
 /* Parameter accessors for IEC Read/Write Parameter FBs.
  * Return false on out-of-range paramNumber or type mismatch. */
 HYD_BOOL HYD_MotionControlFB_ReadParameter(const HYD_MotionControlFB* fb, int paramNumber, HYD_REAL* value);

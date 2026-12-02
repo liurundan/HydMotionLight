@@ -1,6 +1,7 @@
 #include "motion_interface.h"
 #include "segment_limits.h"
 #include "motion_time.h"
+#include "pump_converter.h"
 #include "toggle_mechanism_pool.h"
 #include <string.h>
 #include <stdio.h>
@@ -981,11 +982,20 @@ static void rollbackCreateTransaction(HYD_CREATEMOTION *data__,
     __SET_VAR(data__->, ERRORID, , (IEC_WORD)diagnostic);
 }
 
-static void initializeCreatedAxis(HYD_CREATEMOTION *data__, int axisIndex,
+static HYD_BOOL initializeCreatedAxis(HYD_CREATEMOTION *data__, int axisIndex,
                                   HYD_MechanismType mechanismType,
                                   HYD_UINT8 mechanismSlot)
 {
     HYD_MotionControlFB *fb = &HYD_MotionControlFB_inst[axisIndex];
+
+    HYD_REAL gain = __GET_VAR(data__->FLOW_TO_PUMPSPEED);
+    HYD_REAL speedLimit = __GET_VAR(data__->PUMPSPEED_LIMIT);
+
+    if ((gain != 0.0f || speedLimit != 0.0f) &&
+        !HYD_PumpConverter_ValidateConfig(gain, speedLimit, NULL)) {
+        rollbackCreateTransaction(data__, HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID);
+        return false;
+    }
 
     HYD_MotionControlFB_Init(fb);
     fb->_index = (HYD_UINT8)axisIndex;
@@ -1000,10 +1010,15 @@ static void initializeCreatedAxis(HYD_CREATEMOTION *data__, int axisIndex,
     fb->FB_STATE = HYD_FB_STATE_IDLE;
     fb->USE_RECIPE = __GET_VAR(data__->USE_RECIPE);
     fb->_configuredUseRecipe = fb->USE_RECIPE;
-    fb->FLOW_TO_PUMP_SPEED_GAIN = __GET_VAR(data__->FLOW_TO_PUMPSPEED);
-    fb->PUMP_SPEED_LIMIT = __GET_VAR(data__->PUMPSPEED_LIMIT);
+    if (gain != 0.0f) {
+        fb->FLOW_TO_PUMP_SPEED_GAIN = gain;
+        fb->PUMP_SPEED_LIMIT = speedLimit;
+        fb->_params.flowToPumpSpeedGain = gain;
+        fb->_params.pumpSpeedLimit = speedLimit;
+    }
     fb->_useSimulation = __GET_VAR(data__->USE_SIMULATION);
     fb->_useFixedCycleTime = true;
+    return true;
 }
 
 static void completeCreateTransaction(HYD_CREATEMOTION *data__, int axisIndex)
@@ -1065,9 +1080,9 @@ void __mcl_cmd_CreateMotion(HYD_CREATEMOTION *data__)
                   (IEC_USINT)HYD_TOGGLE_VALIDATION_NONE);
 
         if (mechanismType == HYD_MECHANISM_DIRECT) {
-            initializeCreatedAxis(data__, reservedAxis, mechanismType,
-                                  HYD_TOGGLE_SLOT_NONE);
-            completeCreateTransaction(data__, reservedAxis);
+            if (initializeCreatedAxis(data__, reservedAxis, mechanismType, HYD_TOGGLE_SLOT_NONE)) {
+                completeCreateTransaction(data__, reservedAxis);
+            }
             return;
         }
 
@@ -1151,9 +1166,10 @@ void __mcl_cmd_CreateMotion(HYD_CREATEMOTION *data__)
     HYD_ToggleMechanismPool_ReleaseValidation((HYD_UINT8)token);
     __SET_VAR(data__->, _VALIDATION_TOKEN, ,
               (IEC_USINT)HYD_TOGGLE_VALIDATION_NONE);
-    initializeCreatedAxis(data__, (int)axisIndex,
-                          HYD_MECHANISM_FIVE_POINT_TOGGLE, (HYD_UINT8)slot);
-    completeCreateTransaction(data__, (int)axisIndex);
+    if (initializeCreatedAxis(data__, (int)axisIndex,
+                              HYD_MECHANISM_FIVE_POINT_TOGGLE, (HYD_UINT8)slot)) {
+        completeCreateTransaction(data__, (int)axisIndex);
+    }
 }
 
 static HYD_BOOL toggleConfigurationStateAllowed(

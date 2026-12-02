@@ -1,6 +1,7 @@
 #ifndef HYD_COMMON_TYPES_H
 #define HYD_COMMON_TYPES_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -692,9 +693,26 @@ static inline HYD_REAL HYD_PumpConfig_GetSpeedLimit(const HYD_PumpConfig* cfg) {
     return cfg->maxSpeedRpm;
 }
 
-/* 判断泵配置是否有效（displacement > 0 且 efficiency > 0） */
+/* 完整物理配置必须能够导出有限且为正的增益和流量。 */
 static inline HYD_BOOL HYD_PumpConfig_IsValid(const HYD_PumpConfig* cfg) {
-    return (cfg != NULL && cfg->displacementMlRev > 0.0f && cfg->volumetricEfficiency > 0.0f);
+    HYD_REAL gain;
+    HYD_REAL maxFlow;
+
+    if (cfg == NULL ||
+        !isfinite(cfg->displacementMlRev) || cfg->displacementMlRev <= 0.0f ||
+        !isfinite(cfg->volumetricEfficiency) || cfg->volumetricEfficiency <= 0.0f ||
+        cfg->volumetricEfficiency > 1.0f ||
+        !isfinite(cfg->maxSpeedRpm) || cfg->maxSpeedRpm <= 0.0f) {
+        return false;
+    }
+
+    gain = HYD_PumpConfig_GetFlowToSpeedGain(cfg);
+    if (!isfinite(gain) || gain <= 0.0f) {
+        return false;
+    }
+
+    maxFlow = HYD_PumpConfig_GetSpeedLimit(cfg) / gain;
+    return isfinite(maxFlow) && maxFlow > 0.0f;
 }
 
 /* --- 油缸配置辅助函数 --- */
