@@ -423,7 +423,12 @@ FUNCTION_BLOCK FB_HydAxis
               IF stHydAxisRef.rPressureLimitKi > 0.0 THEN
                 SetParameter(41, stHydAxisRef.rPressureLimitKi);
               END_IF;
-
+              IF stHydAxisRef.rPressureReliefSpeedRpm > 0.0 THEN
+                SetParameter(42, stHydAxisRef.rPressureReliefSpeedRpm);
+              END_IF;
+              IF stHydAxisRef.rPressureIntegralLimit > 0.0 THEN
+                SetParameter(16, stHydAxisRef.rPressureIntegralLimit);
+              END_IF;
               IF iMechBaseClass = 1 THEN
                 iStep := 1;
               ELSE
