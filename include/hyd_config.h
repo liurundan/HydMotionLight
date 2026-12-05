@@ -543,6 +543,41 @@ typedef HYD_REAL HYD_TIME;
     #define HYD_PRESSURE_NOTCH_MAX_HZ 200.0f
 #endif
 
+/* --- 压力推进/交接（src/pressure_controller.c、src/motion_control.c；spec 2026-12-05 §4.1） ---
+ * 参数 44 > 0 且段目标 ≥ 参数 44 时启用。推进期间输出本段流量上限，积分保持，参考贴住实测。
+ * 当 T − P ≤ v·Td + v²/(2·BRAKE_DECEL) + MARGIN 时交接，Td = HYD_PRESSURE_REF_DELAY_SAMPLES × 1 ms。 */
+
+/* 推进判据专用的压力变化率一阶滤波系数（τ ≈ 9.5 ms）。不借用参数 19：IEC 路径默认
+ * 0.5，叠加实测噪声后最坏 t100 达 1009 ms。无量纲。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA
+    #define HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA 0.1f
+#endif
+
+/* 交接后参考轨迹的减速度下限。单位：bar/s²。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_BRAKE_DECEL
+    #define HYD_THRESH_PRESSURE_PUSH_BRAKE_DECEL 15000.0f
+#endif
+
+/* 交接余量。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_MARGIN_BAR
+    #define HYD_THRESH_PRESSURE_PUSH_MARGIN_BAR 3.0f
+#endif
+
+/* 再次进入推进：参考 − 实测 超过该值。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_LAG_BAR
+    #define HYD_THRESH_PRESSURE_PUSH_LAG_BAR 5.0f
+#endif
+
+/* 再次进入推进所需的连续拍数（1–255）。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS
+    #define HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS 15
+#endif
+
+/* 再次进入推进时，压力变化率须低于该值，表示压力被机构吃住。单位：bar/s。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_STALL_RATE
+    #define HYD_THRESH_PRESSURE_PUSH_STALL_RATE 200.0f
+#endif
+
 /* --- 泵轴角同步纹波补偿（src/pressure_ripple_comp.c；spec 2026-11-23 §4.5） --- */
 
 /* LMS 学习速率。单位：1/s。 */

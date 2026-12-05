@@ -700,6 +700,25 @@ static HYD_REAL HYD_DelayReference(HYD_PressureControllerState* state, HYD_REAL 
     return delayed;
 }
 
+/* ---- 推进/交接（spec 2026-12-05 §4.1） ---- */
+
+#define HYD_PUSH_DT ((HYD_REAL)HYD_DEFAULT_RBF_PID_SAMPLING_PERIOD)
+#define HYD_PUSH_TD (HYD_PUSH_DT * (HYD_REAL)HYD_PRESSURE_REF_DELAY_SAMPLES)
+
+/* Pressure the seeded reference still needs to stop at the target. */
+static HYD_REAL HYD_PushBrakeDistance(HYD_REAL rate)
+{
+    return rate * HYD_PUSH_TD +
+           rate * rate * (0.5f / HYD_THRESH_PRESSURE_PUSH_BRAKE_DECEL) +
+           HYD_THRESH_PRESSURE_PUSH_MARGIN_BAR;
+}
+
+static void HYD_StopPush(HYD_PressureControllerState* state)
+{
+    state->pushActive = HYD_FALSE;
+    state->pushLagCount = 0U;
+}
+
 HYD_BOOL HYD_PressureController_ResolveRateLimits(HYD_REAL kqBarPerSecRpm,
                                                   HYD_REAL ksysBarPerRpm,
                                                   HYD_REAL flowToPumpSpeedGain,
@@ -776,6 +795,90 @@ void HYD_PressureController_RequestTracking(HYD_PressureControllerState* state, 
 HYD_BOOL HYD_PressureController_IsZeroTargetActive(const HYD_PressureControllerState* state)
 {
     return state != NULL && state->zeroDumpPhase != HYD_PRESSURE_DUMP_IDLE;
+}
+
+void HYD_PressureController_ConfigureNotch(HYD_PressureControllerState* state,
+                                           HYD_REAL centerHz, HYD_REAL initialPressure)
+{
+    if (state == NULL) return;
+    HYD_NotchFilter_Init(&state->notch, centerHz, (HYD_REAL)HYD_DEFAULT_RBF_PID_SAMPLING_PERIOD);
+    HYD_NotchFilter_Reset(&state->notch, initialPressure);
+}
+
+void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
+                                       const HYD_PressurePushInput* input,
+                                       HYD_PressurePushOutput* output)
+{
+    HYD_REAL pressure;
+    HYD_REAL target;
+    HYD_REAL rate;
+    HYD_REAL room;
+    unsigned int index;
+
+    if (output == NULL) return;
+    output->action = HYD_PRESSURE_PUSH_NONE;
+    output->seedPressure = 0.0f;
+    output->seedRate = 0.0f;
+    if (state == NULL || input == NULL) return;
+
+    pressure = input->measuredPressure;
+    target = input->targetPressure;
+    if (!state->initialized || !isfinite(pressure) || !isfinite(target)) {
+        HYD_StopPush(state);
+        state->pushRate = 0.0f;
+        return;
+    }
+    /* Push-only rate: Execute leaves the last scan's pressure in previousFilteredPressure. */
+    state->pushRate += HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA *
+        ((pressure - state->previousFilteredPressure) * (1.0f / HYD_PUSH_DT) - state->pushRate);
+    if (!input->allowed || !(input->minTargetPressure > 0.0f) ||
+        target < input->minTargetPressure ||
+        target < HYD_THRESH_PRESSURE_ZERO_TARGET_BAR || target < pressure || state->reliefActive) {
+        HYD_StopPush(state);
+        return;
+    }
+
+    rate = (state->pushRate > 0.0f) ? state->pushRate : 0.0f;
+    room = target - pressure;
+    output->seedRate = rate;
+    if (!state->pushActive) {
+        HYD_BOOL lagging = (input->referencePressure - pressure > HYD_THRESH_PRESSURE_PUSH_LAG_BAR) &&
+                           (state->pushRate < HYD_THRESH_PRESSURE_PUSH_STALL_RATE);
+        if (!lagging) {
+            state->pushLagCount = 0U;
+        } else if (state->pushLagCount < 255U) {
+            ++state->pushLagCount;
+        }
+        if (!((input->targetRaised ||
+               state->pushLagCount >= (HYD_UINT8)HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS) &&
+              room > HYD_PushBrakeDistance(rate))) {
+            return;
+        }
+        state->pushActive = HYD_TRUE;
+        state->pushLagCount = 0U;
+    } else if (room <= HYD_PushBrakeDistance(rate)) {
+        /* Handover: lead the reference by the loop delay Td and fill the delay
+         * line along the measured slope, oldest entry = P. The delayed
+         * reference then starts at P with slope v and the PI sees no error
+         * step (spec 2026-12-05 §4.1, rev 2). */
+        HYD_StopPush(state);
+        output->action = HYD_PRESSURE_PUSH_HANDOVER;
+        output->seedPressure = (pressure + rate * HYD_PUSH_TD < target)
+            ? pressure + rate * HYD_PUSH_TD : target;
+        for (index = 0U; index < (unsigned int)HYD_PRESSURE_REF_DELAY_SAMPLES; ++index) {
+            HYD_REAL reference = pressure + rate * HYD_PUSH_DT * (HYD_REAL)index;
+            state->referenceDelay[index] = (reference < target) ? reference : target;
+        }
+        state->referenceDelayIndex = 0U;
+        state->referenceDelayPrimed = HYD_TRUE;
+        return;
+    }
+    output->action = HYD_PRESSURE_PUSH_ACTIVE;
+    output->seedPressure = pressure;
+    /* Execute refills the delay line from the tracked reference, and the
+     * reference stepping down to P is not a target drop for relief. */
+    state->referenceDelayPrimed = HYD_FALSE;
+    state->previousTargetPressure = pressure;
 }
 
 /* Target 0 (docs/data_deg/inject-org-1126, 2026-11-30): release at the full
@@ -875,6 +978,27 @@ static HYD_BOOL HYD_ExecuteZeroTargetDump(const HYD_MotionSegment* segment,
     return HYD_TRUE;
 }
 
+static void HYD_WriteModelDebug(const HYD_PressureControllerInput* input,
+                                HYD_REAL feedforwardFlow,
+                                HYD_REAL feedbackFlow,
+                                HYD_REAL rippleFlow,
+                                const HYD_PressureRippleCompOutput* ripple,
+                                HYD_REAL error,
+                                HYD_BOOL pushing)
+{
+    HYD_Debug_SetValue(0U, (float)input->targetPressure);
+    HYD_Debug_SetValue(1U, (float)input->targetPressureRate);
+    HYD_Debug_SetValue(2U, (float)feedforwardFlow);
+    HYD_Debug_SetValue(3U, (float)feedbackFlow);
+    HYD_Debug_SetValue(4U, (float)rippleFlow);
+    HYD_Debug_SetValue(5U, (float)ripple->amplitude[0]);
+    /* Slot 6: second ripple amplitude with compensation on (parameter 39 > 0),
+     * otherwise the push state (spec 2026-12-05 §4.4). */
+    HYD_Debug_SetValue(6U, (input->pumpRippleOrder > 0U)
+        ? (float)ripple->amplitude[1] : (pushing ? 1.0f : 0.0f));
+    HYD_Debug_SetValue(7U, (float)error);
+}
+
 void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
                                     HYD_PressureControllerState* state,
                                     const HYD_PressureControllerInput* input,
@@ -899,6 +1023,7 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
     HYD_REAL feedforwardFlow;
     HYD_REAL rippleFlow = 0.0;
     HYD_PressureRippleCompOutput rippleOutput;
+    HYD_REAL notchedPressure;
 
     if (output == NULL) return;
 
@@ -913,6 +1038,10 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
             HYD_ClampReal(input->feedforwardFlow, input->outputMin, input->outputMax),
             input->timestamp);
     }
+
+    /* The notch runs every scan, also while dumping or pushing, so its state
+     * is current whenever the PI uses it (spec 2026-12-05 §4.2). */
+    notchedPressure = HYD_NotchFilter_Step(&state->notch, input->measuredPressure);
 
     if (HYD_ExecuteZeroTargetDump(segment, state, input, output)) return;
 
@@ -940,7 +1069,10 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
 
     /* F3：外层段死区是 RBF 分支的唯一死区（内层已旁路）；
        对非 RBF 分支此处仍为唯一死区，行为不变 */
-    error = HYD_ApplyPressureDeadband(referencePressure - filteredPressure, config.deadband);
+    /* Model path: the PI error uses the notched pressure; everything else
+     * (rate, relief, reported pressure) keeps the raw pressure. */
+    error = HYD_ApplyPressureDeadband(
+        referencePressure - (modelActive ? notchedPressure : filteredPressure), config.deadband);
 
     trackingRequested = state->trackingRequested ||
                         ((state->activeStrategy != HYD_PRESSURE_CONTROLLER_NONE) &&
@@ -1034,6 +1166,32 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
         state->initialized = true;
         state->trackingRequested = false;
         state->integralOutput = 0.0;
+        state->previousError = error;
+        state->previousFilteredPressure = filteredPressure;
+        state->previousFilteredPressureRate = filteredPressureRate;
+        state->previousOutput = outputFlow;
+        state->previousTimestamp = input->timestamp;
+        state->activeStrategy = config.strategy;
+        return;
+    }
+
+    if (modelActive && state->pushActive) {
+        /* Push (spec 2026-12-05 §4.1): segment flow cap, integral held,
+         * ripple learning frozen; motion_control keeps the reference on P. */
+        outputFlow = config.outputMax;
+        output->integralTerm = state->integralOutput;
+        output->feedbackFlow = outputFlow - feedforwardFlow;
+        output->unsaturatedOutputFlow = outputFlow;
+        output->outputFlow = outputFlow;
+        output->saturated = HYD_TRUE;
+        output->referencePressureRate = input->targetPressureRate;
+        if (input->rippleComp != NULL) {
+            input->rippleComp->lastClipped = true;
+        }
+        HYD_WriteModelDebug(input, feedforwardFlow, output->feedbackFlow, 0.0f,
+                            &rippleOutput, error, HYD_TRUE);
+        state->initialized = true;
+        state->trackingRequested = false;
         state->previousError = error;
         state->previousFilteredPressure = filteredPressure;
         state->previousFilteredPressureRate = filteredPressureRate;
@@ -1137,14 +1295,8 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
         }
         output->referencePressureRate = input->targetPressureRate;
         output->rippleCompFlow = rippleFlow;
-        HYD_Debug_SetValue(0U, (float)input->targetPressure);
-        HYD_Debug_SetValue(1U, (float)input->targetPressureRate);
-        HYD_Debug_SetValue(2U, (float)feedforwardFlow);
-        HYD_Debug_SetValue(3U, (float)output->feedbackFlow);
-        HYD_Debug_SetValue(4U, (float)rippleFlow);
-        HYD_Debug_SetValue(5U, (float)rippleOutput.amplitude[0]);
-        HYD_Debug_SetValue(6U, (float)rippleOutput.amplitude[1]);
-        HYD_Debug_SetValue(7U, (float)error);
+        HYD_WriteModelDebug(input, feedforwardFlow, output->feedbackFlow, rippleFlow,
+                            &rippleOutput, error, HYD_FALSE);
     }
 
     state->initialized = true;

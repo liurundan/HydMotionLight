@@ -5,6 +5,7 @@
 
 #include "motion_control.h"
 #include "pressure_controller.h"
+#include "debug_values.h"
 
 static HYD_MotionSegment make_segment(HYD_PressureControllerType strategy) {
     HYD_MotionSegment segment;
@@ -687,6 +688,215 @@ static void test_leaving_zero_target_resynchronizes_rbf(void) {
     assert(output.trackingApplied);
 }
 
+/* ===================== Push/handover and notch (spec 2026-12-05 §4.1/§4.2) ===================== */
+
+#define TWO_PI_D 6.283185307179586
+
+static HYD_PressurePushInput make_push_input(HYD_REAL target, HYD_REAL pressure, HYD_REAL reference) {
+    HYD_PressurePushInput push;
+    memset(&push, 0, sizeof(push));
+    push.targetPressure = target;
+    push.measuredPressure = pressure;
+    push.referencePressure = reference;
+    push.minTargetPressure = 60.0f;          /* parameter 44 on the clamp */
+    push.targetRaised = HYD_FALSE;
+    push.allowed = HYD_TRUE;
+    return push;
+}
+
+static void test_push_is_off_without_gate_below_gate_or_without_model(void) {
+    HYD_PressureControllerState state;
+    HYD_PressurePushInput in;
+    HYD_PressurePushOutput out;
+
+    HYD_PressureController_InitState(&state, 15.0, 0.0, 0.0);
+    in = make_push_input(120.0f, 15.0f, 15.0f);
+    in.targetRaised = HYD_TRUE;
+    in.minTargetPressure = 0.0f;                         /* parameter 44 = 0 */
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_NONE && !state.pushActive);
+
+    in = make_push_input(15.0f, 5.0f, 5.0f);             /* mould protection: 15 < 60 bar */
+    in.targetRaised = HYD_TRUE;
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_NONE && !state.pushActive);
+
+    in = make_push_input(120.0f, 15.0f, 15.0f);
+    in.targetRaised = HYD_TRUE;
+    in.allowed = HYD_FALSE;                              /* no profiled model path */
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_NONE && !state.pushActive);
+}
+
+static void test_push_enters_on_raised_target_and_execute_outputs_cap(void) {
+    HYD_MotionSegment segment = make_model_segment();
+    HYD_PressureControllerState state;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput output;
+    HYD_PressurePushInput in;
+    HYD_PressurePushOutput out;
+
+    HYD_PressureController_InitState(&state, 15.0, 0.0, 0.0);
+    state.integralOutput = 0.3f;
+    in = make_push_input(120.0f, 15.0f, 15.0f);
+    in.targetRaised = HYD_TRUE;
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_ACTIVE && state.pushActive);
+    assert(out.seedPressure == 15.0f && out.seedRate == 0.0f);
+
+    fill_model_input(&input, 0.001);
+    input.targetPressure = out.seedPressure;       /* motion_control keeps the reference on P */
+    input.targetPressureRate = out.seedRate;
+    input.measuredPressure = 15.0;
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    assert(output.outputFlow == input.outputMax);
+    assert(output.saturated);
+    assert(state.integralOutput == 0.3f);           /* held while pushing */
+    assert(HYD_Debug_GetValue(6U) == 1.0f);         /* slot 6 = push state with ripple order 0 */
+}
+
+static void test_push_hands_over_with_lead_and_ramped_delay_line(void) {
+    HYD_PressureControllerState state;
+    HYD_PressurePushInput in;
+    HYD_PressurePushOutput out;
+    HYD_REAL pressure = 15.0f;
+    int k;
+
+    HYD_PressureController_InitState(&state, 15.0, 0.0, 0.0);
+    in = make_push_input(120.0f, pressure, pressure);
+    in.targetRaised = HYD_TRUE;
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_ACTIVE);
+    /* 1 bar per scan = 1000 bar/s. D(v) = v·0.012 + v²/30000 + 3 ≈ 48 bar: hand over near 72 bar. */
+    for (k = 0; k < 200 && out.action != HYD_PRESSURE_PUSH_HANDOVER; ++k) {
+        state.previousFilteredPressure = pressure;      /* what Execute stores every scan */
+        pressure += 1.0f;
+        in = make_push_input(120.0f, pressure, pressure);
+        HYD_PressureController_UpdatePush(&state, &in, &out);
+    }
+    printf("  handover at %.1f bar, seed %.2f bar, %.0f bar/s\n",
+           (double)pressure, (double)out.seedPressure, (double)out.seedRate);
+    assert(out.action == HYD_PRESSURE_PUSH_HANDOVER && !state.pushActive);
+    assert(pressure > 65.0f && pressure < 78.0f);
+    assert(fabs(out.seedPressure - (pressure + out.seedRate * 0.012f)) < 1.0e-3f);
+    assert(state.referenceDelayPrimed && state.referenceDelayIndex == 0U);
+    assert(state.referenceDelay[0] == pressure);
+    assert(fabs(state.referenceDelay[HYD_PRESSURE_REF_DELAY_SAMPLES - 1] -
+                (pressure + out.seedRate * 0.001f * (HYD_REAL)(HYD_PRESSURE_REF_DELAY_SAMPLES - 1))) < 1.0e-3f);
+}
+
+static void test_push_reenters_after_dwell_only_when_stalled(void) {
+    HYD_MotionSegment segment = make_model_segment();
+    HYD_PressureControllerState state;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput output;
+    HYD_PressurePushInput in;
+    HYD_PressurePushOutput out;
+    int k;
+
+    HYD_PressureController_InitState(&state, 100.0, 0.0, 0.0);
+    state.previousTargetPressure = 106.0f;               /* the reference was 6 bar ahead */
+    state.targetPressureInitialized = HYD_TRUE;
+    for (k = 1; k <= HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS; ++k) {
+        in = make_push_input(120.0f, 100.0f, 106.0f);    /* lag 6 > 5 bar, dP/dt 0 */
+        HYD_PressureController_UpdatePush(&state, &in, &out);
+        if (k < HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS) {
+            assert(out.action == HYD_PRESSURE_PUSH_NONE);
+        }
+    }
+    assert(out.action == HYD_PRESSURE_PUSH_ACTIVE && state.pushActive);
+    /* The reference drops from 106 to P = 100: that must not read as a target drop for relief. */
+    fill_model_input(&input, 0.001);
+    input.targetPressure = out.seedPressure;
+    input.measuredPressure = 100.0;
+    HYD_PressureController_Execute(&segment, &state, &input, &output);
+    assert(!output.reliefActive);
+    assert(output.outputFlow == input.outputMax);
+
+    /* Still rising faster than the stall rate: no re-entry. */
+    HYD_PressureController_InitState(&state, 100.0, 0.0, 0.0);
+    state.pushRate = 300.0f;
+    for (k = 0; k < 30; ++k) {
+        state.previousFilteredPressure = 100.0f - 0.3f;  /* keeps the filtered rate at 300 bar/s */
+        in = make_push_input(120.0f, 100.0f, 106.0f);
+        HYD_PressureController_UpdatePush(&state, &in, &out);
+        assert(out.action == HYD_PRESSURE_PUSH_NONE);
+    }
+}
+
+static void test_push_leaves_on_lowered_target_or_relief(void) {
+    HYD_PressureControllerState state;
+    HYD_PressurePushInput in;
+    HYD_PressurePushOutput out;
+
+    HYD_PressureController_InitState(&state, 15.0, 0.0, 0.0);
+    in = make_push_input(120.0f, 15.0f, 15.0f);
+    in.targetRaised = HYD_TRUE;
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(state.pushActive);
+    in = make_push_input(50.0f, 16.0f, 16.0f);            /* target below the gate */
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_NONE && !state.pushActive);
+
+    in = make_push_input(120.0f, 16.0f, 16.0f);
+    in.targetRaised = HYD_TRUE;
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(state.pushActive);
+    state.reliefActive = HYD_TRUE;
+    in.targetRaised = HYD_FALSE;
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_NONE && !state.pushActive);
+
+    /* Target lowered below P but still above the gate: abort, no handover,
+     * so the delay line is not seeded (spec 2026-12-05 §4.1). */
+    HYD_PressureController_InitState(&state, 80.0, 0.0, 0.0);
+    in = make_push_input(120.0f, 80.0f, 80.0f);
+    in.targetRaised = HYD_TRUE;
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_ACTIVE && state.pushActive);
+    in = make_push_input(70.0f, 80.0f, 80.0f);
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_NONE && !state.pushActive);
+    assert(!state.referenceDelayPrimed);
+
+    /* Segment switch: InitState ends the push and clears its state. */
+    in = make_push_input(120.0f, 81.0f, 81.0f);           /* 1 bar above the last scan */
+    in.targetRaised = HYD_TRUE;
+    HYD_PressureController_UpdatePush(&state, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_ACTIVE && state.pushActive && state.pushRate > 0.0f);
+    HYD_PressureController_InitState(&state, 15.0, 0.0, 0.0);
+    assert(!state.pushActive && state.pushRate == 0.0f && state.pushLagCount == 0U);
+}
+
+static void test_notch_acts_on_model_error_only(void) {
+    HYD_MotionSegment segment = make_model_segment();
+    HYD_PressureControllerState state;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput output;
+    double maxError = 0.0;
+    double maxReported = 0.0;
+    int k;
+
+    HYD_PressureController_InitState(&state, 100.0, 0.0, 0.0);
+    HYD_PressureController_ConfigureNotch(&state, 46.0f, 100.0f);
+    fill_model_input(&input, 0.0);
+    input.targetPressure = 100.0;
+    for (k = 1; k <= 3000; ++k) {
+        input.timestamp = (HYD_TIME)k * 0.001;
+        input.measuredPressure = (HYD_REAL)(100.0 + 2.0 * sin(TWO_PI_D * 46.0 * k * 0.001));
+        HYD_PressureController_Execute(&segment, &state, &input, &output);
+        if (k > 2000) {
+            if (fabs(output.controlError) > maxError) maxError = fabs(output.controlError);
+            if (fabs(output.filteredPressure - 100.0) > maxReported) {
+                maxReported = fabs(output.filteredPressure - 100.0);
+            }
+        }
+    }
+    printf("  notch: 2 bar at 46 Hz -> error %.3f bar, reported pressure %.3f bar\n", maxError, maxReported);
+    assert(maxError < 0.2);          /* −23 dB of 2 bar is about 0.14 bar */
+    assert(maxReported > 1.9);       /* the reported pressure stays raw */
+}
+
 int main(void) {
     test_rbf_basic_execution();
     test_pressure_feedback_is_not_filtered_by_controller();
@@ -708,6 +918,12 @@ int main(void) {
     test_zero_target_at_low_pressure_stays_idle();
     test_leaving_zero_target_restarts_pi_from_measured_pressure();
     test_leaving_zero_target_resynchronizes_rbf();
+    test_push_is_off_without_gate_below_gate_or_without_model();
+    test_push_enters_on_raised_target_and_execute_outputs_cap();
+    test_push_hands_over_with_lead_and_ramped_delay_line();
+    test_push_reenters_after_dwell_only_when_stalled();
+    test_push_leaves_on_lowered_target_or_relief();
+    test_notch_acts_on_model_error_only();
     puts("Pressure controller tests passed.");
     return 0;
 }

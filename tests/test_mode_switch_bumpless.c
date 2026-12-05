@@ -688,8 +688,9 @@ int main(void) {
      * +16: 两份 HYD_ContinuousAbsoluteContext 各加 flowPercent / flowRampRate。
      * +104: 压力环二自由度（参考延迟线、轨迹状态、参数 37–39、纹波补偿系数）。
      * +8: 限压 PI 参数 40/41（限幅状态 pressureScale/LastTime 换成积分，−4，被对齐吃掉）。
-     * +8: 参数 43/44（陷波、推进门槛；spec 2026-12-05）。 */
-    assert(sizeof(HYD_MotionControlFB) <= 3448U);
+     * +8: 参数 43/44（陷波、推进门槛；spec 2026-12-05）。
+     * +32: 推进状态与反馈陷波（pushRate + 陷波 24 B；pushActive 主机布局 +4）。 */
+    assert(sizeof(HYD_MotionControlFB) <= 3480U);
 #endif
     printf("Running bumpless direct mode handover tests...\n");
     test_absolute_pressure_flow_cap();

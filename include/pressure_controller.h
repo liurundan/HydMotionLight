@@ -4,6 +4,7 @@
 #include "common_types.h"
 #include "rbf_pid.h"
 #include "pressure_ripple_comp.h"
+#include "notch_filter.h"
 
 #define HYD_RBF_GAIN_OVERRIDE_KP 0x01u
 #define HYD_RBF_GAIN_OVERRIDE_KI 0x02u
@@ -48,12 +49,16 @@ typedef struct {
     HYD_BOOL targetPressureInitialized;
     HYD_BOOL reliefActive;
     HYD_PressureControllerType activeStrategy;
+    HYD_BOOL pushActive;       /* spec 2026-12-05 §4.1: flow cap, integral held (padding byte on short-enum targets) */
     RBF_PID_Handle rbfPid;
     HYD_REAL referenceDelay[HYD_PRESSURE_REF_DELAY_SAMPLES]; /* model path: reference history */
     HYD_UINT8 referenceDelayIndex;
     HYD_BOOL referenceDelayPrimed;
     HYD_UINT8 zeroDumpPhase;   /* HYD_PRESSURE_DUMP_*: target-0 maximum-rate release */
+    HYD_UINT8 pushLagCount;    /* scans with reference − P above HYD_THRESH_PRESSURE_PUSH_LAG_BAR (padding byte) */
     HYD_REAL zeroDumpScale;    /* relief flow weight, 1 -> 0 while fading */
+    HYD_REAL pushRate;         /* bar/s, push-only filtered dP/dt (HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA) */
+    HYD_NotchFilter notch;     /* PI error feedback notch, parameter 43 (spec 2026-12-05 §4.2) */
 } HYD_PressureControllerState;
 
 typedef struct {
@@ -87,6 +92,25 @@ typedef struct {
     HYD_REAL rippleCompFlow;        /* L/min, model path only */
 } HYD_PressureControllerOutput;
 
+typedef enum {
+    HYD_PRESSURE_PUSH_NONE = 0,   /* normal 2-DOF control this scan */
+    HYD_PRESSURE_PUSH_ACTIVE,     /* push: reference on P, output = flow cap */
+    HYD_PRESSURE_PUSH_HANDOVER    /* seed the reference, then run normally */
+} HYD_PressurePushAction;
+typedef struct {
+    HYD_REAL targetPressure;      /* segment target [bar] */
+    HYD_REAL measuredPressure;    /* AXIS_REF.pressure, MA3 in the process layer [bar] */
+    HYD_REAL referencePressure;   /* profiled reference before this scan's step [bar] */
+    HYD_REAL minTargetPressure;   /* parameter 44 [bar]; 0 disables push */
+    HYD_BOOL targetRaised;        /* new segment, or the target rose this scan */
+    HYD_BOOL allowed;             /* profiled model path available this scan */
+} HYD_PressurePushInput;
+typedef struct {
+    HYD_PressurePushAction action;
+    HYD_REAL seedPressure;        /* ACTIVE: P; HANDOVER: min(P + v·Td, T) [bar] */
+    HYD_REAL seedRate;            /* v = max(push-filtered dP/dt, 0) [bar/s] */
+} HYD_PressurePushOutput;
+
 void HYD_PressureController_ClearState(HYD_PressureControllerState* state);
 void HYD_PressureController_InitState(HYD_PressureControllerState* state,
                                       HYD_REAL initialPressure,
@@ -111,6 +135,19 @@ HYD_BOOL HYD_PressureController_ResolveRateLimits(HYD_REAL kqBarPerSecRpm,
                                                   HYD_REAL reliefFlow,
                                                   HYD_REAL* riseRate,
                                                   HYD_REAL* fallRate);
+/* Pressure push/handover decision (spec 2026-12-05 §4.1), called once per scan
+ * before the reference step. Updates the push-only dP/dt from the last
+ * scan's pressure. ACTIVE: put the reference on seedPressure with slope
+ * seedRate; Execute then outputs the flow cap with the integral held.
+ * HANDOVER: seed the reference at seedPressure (P led by the loop delay) and
+ * step normally; the delay line is already filled along the measured slope. */
+void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
+                                       const HYD_PressurePushInput* input,
+                                       HYD_PressurePushOutput* output);
+/* Parameter 43 (spec 2026-12-05 §4.2): call after InitState; 0 keeps the
+ * pass-through. The notch starts in steady state at initialPressure. */
+void HYD_PressureController_ConfigureNotch(HYD_PressureControllerState* state,
+                                           HYD_REAL centerHz, HYD_REAL initialPressure);
 void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
                                     HYD_PressureControllerState* state,
                                     const HYD_PressureControllerInput* input,
