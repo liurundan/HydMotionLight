@@ -2976,7 +2976,10 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
     }
 
     executionReference->elapsedTime = elapsed;
-    executionReference->pressureReference = (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP)
+    /* While pushing the PI reference sits on P; completion and diagnostics
+     * keep the segment target (spec 2026-12-05 §4.1). */
+    executionReference->pressureReference = (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP &&
+                                             !fb->_pressureController.pushActive)
         ? rampOutput->rampedPressure
         : segment->targetPressure;
     executionReference->flowReference = pumpOutput->commandFlow;

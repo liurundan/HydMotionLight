@@ -215,10 +215,55 @@ static void test_without_push_reproduces_slow_rise(void) {
     assert(m.t100 < 0 || m.t100 > 1300);
 }
 
+/* While pushing, the PI tracks P internally, but completion and diagnostics
+ * see the segment target (spec 2026-12-05 §4.1): an END_PRESSURE segment must
+ * not complete on the reference that sits on P. */
+static void test_end_pressure_waits_for_target_while_pushing(void) {
+    static HYD_MotionControlFB fb;
+    TogglePlant plant;
+    HYD_MotionSegment segment;
+    int pushScans = 0;
+    int lastPush = -1;
+    int firstInBand = -1;
+    int done = -1;
+    int k;
+
+    plant_reset(&plant, 2.0, 2.0);
+    configure_fb(&fb, 60.0f);
+    segment = make_handle_segment(120.0);
+    segment.endCondition = HYD_END_PRESSURE;
+    segment.pressureTolerance = 2.0f;
+    segment.stableWindow = 0.05f;
+    fb.AXIS_REF.pressure = (HYD_REAL)plant.measured;
+    fb.AXIS_REF.timestamp = 0.0f;
+    assert(HYD_MotionControlFB_LoadDirectSegment(&fb, &segment));
+    assert(HYD_MotionControlFB_StartSegment(&fb, 0U, 0.0f));
+    for (k = 0; k < HP_SCANS && done < 0; ++k) {
+        double p = plant.measured;
+        scan(&plant, &fb);
+        if (fb._pressureController.pushActive) {
+            ++pushScans;
+            lastPush = k;
+            assert(fb.STATE.references.pressureReference == segment.targetPressure);
+        }
+        if (firstInBand < 0 && fabs(p - 120.0) <= 2.0) firstInBand = k;
+        if (fb.SEGMENT_COMPLETED) done = k;
+    }
+    printf("  END_PRESSURE 120 bar, 44 = 60: push scans %d (last %d ms), first in band %d ms, "
+           "completed %d ms at %.2f bar\n",
+           pushScans, lastPush, firstInBand, done, (double)fb.AXIS_REF.pressure);
+    assert(pushScans > 0);
+    /* After the handover the profiled reference is reported again, so the
+     * stable window may start a few scans before P enters the band. */
+    assert(firstInBand >= 0 && done > firstInBand);
+    assert(fabs(fb.AXIS_REF.pressure - 120.0) <= 2.0);
+}
+
 int main(void) {
     printf("Pressure push closed-loop tests (spec 2026-12-05)\n");
     test_without_push_reproduces_slow_rise();
     test_push_meets_targets_across_kq();
+    test_end_pressure_waits_for_target_while_pushing();
     puts("Pressure push closed-loop tests passed.");
     return 0;
 }
