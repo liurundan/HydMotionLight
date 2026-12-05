@@ -212,7 +212,7 @@ static void test_without_push_reproduces_slow_rise(void) {
     run_case(2.0, 0.0f, &m);
     printf("  no push (parameter 44 = 0): t100 %d ms, peak %.2f bar\n", m.t100, m.peak);
     assert(m.hpPushScans == 0);
-    assert(m.t100 < 0 || m.t100 > 1300);
+    assert(m.t100 > 1300 && m.t100 < HP_SCANS);
 }
 
 /* While pushing, the PI tracks P internally, but completion and diagnostics

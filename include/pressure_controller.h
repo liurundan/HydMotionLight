@@ -108,7 +108,7 @@ typedef struct {
 typedef struct {
     HYD_PressurePushAction action;
     HYD_REAL seedPressure;        /* ACTIVE: P; HANDOVER: min(P + v·Td, T) [bar] */
-    HYD_REAL seedRate;            /* v = max(push-filtered dP/dt, 0) [bar/s] */
+    HYD_REAL seedRate;            /* ACTIVE/HANDOVER: v = max(push-filtered dP/dt, 0) [bar/s]; ignore on NONE */
 } HYD_PressurePushOutput;
 
 void HYD_PressureController_ClearState(HYD_PressureControllerState* state);

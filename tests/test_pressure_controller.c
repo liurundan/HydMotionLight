@@ -735,6 +735,7 @@ static void test_push_enters_on_raised_target_and_execute_outputs_cap(void) {
     HYD_PressureControllerOutput output;
     HYD_PressurePushInput in;
     HYD_PressurePushOutput out;
+    HYD_PressureControllerState normal;
 
     HYD_PressureController_InitState(&state, 15.0, 0.0, 0.0);
     state.integralOutput = 0.3f;
@@ -747,12 +748,16 @@ static void test_push_enters_on_raised_target_and_execute_outputs_cap(void) {
     fill_model_input(&input, 0.001);
     input.targetPressure = out.seedPressure;       /* motion_control keeps the reference on P */
     input.targetPressureRate = out.seedRate;
-    input.measuredPressure = 15.0;
+    input.measuredPressure = 10.0;                 /* 5 bar error: normal PI would integrate */
+    normal = state;
+    normal.pushActive = HYD_FALSE;
     HYD_PressureController_Execute(&segment, &state, &input, &output);
     assert(output.outputFlow == input.outputMax);
     assert(output.saturated);
     assert(state.integralOutput == 0.3f);           /* held while pushing */
     assert(HYD_Debug_GetValue(6U) == 1.0f);         /* slot 6 = push state with ripple order 0 */
+    HYD_PressureController_Execute(&segment, &normal, &input, &output);
+    assert(normal.integralOutput > 0.3f);           /* the same scan without the push */
 }
 
 static void test_push_hands_over_with_lead_and_ramped_delay_line(void) {
