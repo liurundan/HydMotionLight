@@ -753,7 +753,7 @@ static void test_pressure_notch_and_push_parameters_roundtrip_and_validation(voi
 - [ ] **Step 4: 调整主机端尺寸上限（+8 B，3440 → 3448）**
 
 `tests/test_mode_switch_bumpless.c`：
-- 在 `+8: 限压 PI 参数 40/41 ...` 注释行之后加一行注释：`     * +8: 参数 43/44（陷波、推进门槛；spec 2026-12-05）。`
+- 注释块最后一行 `     * +8: 限压 PI 参数 40/41（…被对齐吃掉）。 */` 以 ` */` 结尾：先删掉这一行末尾的 ` */`，再在它之后加一行 `     * +8: 参数 43/44（陷波、推进门槛；spec 2026-12-05）。 */`
 - 断言改为 `assert(sizeof(HYD_MotionControlFB) <= 3448U);`
 
 `tests/test_toggle_mechanism_pool.c`：
@@ -1305,7 +1305,7 @@ static void HYD_WriteModelDebug(const HYD_PressureControllerInput* input,
 - [ ] **Step 6: 调整主机端尺寸上限（+32 B，3448 → 3480）**
 
 `tests/test_mode_switch_bumpless.c`：
-- 在 Task 4 加的注释行之后加 `     * +32: 推进状态与反馈陷波（pushRate + 陷波 24 B；pushActive 主机布局 +4）。`
+- 删掉 Task 4 所加注释行末尾的 ` */`，再在它之后加一行 `     * +32: 推进状态与反馈陷波（pushRate + 陷波 24 B；pushActive 主机布局 +4）。 */`
 - 断言改为 `<= 3480U`。
 
 `tests/test_toggle_mechanism_pool.c`：
