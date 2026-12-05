@@ -1943,6 +1943,10 @@ static HYD_BOOL HYD_PrimeSegmentControllers(HYD_MotionControlFB* fb,
                                      fb->AXIS_REF.pressure,
                                      initialPressureControlOutput,
                                      controllerTime);
+    /* Parameter 43 (spec 2026-12-05 §4.2): the notch starts at the measured pressure. */
+    HYD_PressureController_ConfigureNotch(&fb->_pressureController,
+                                          fb->_params.pressureNotchHz,
+                                          fb->AXIS_REF.pressure);
     /* Spec 4.5: no ripple output while a new segment rises; the learned
      * coefficients carry over. */
     fb->_pressureRippleComp.fade = 0.0;
@@ -2594,6 +2598,29 @@ static HYD_BOOL HYD_ResolvePressureProfileLimits(const HYD_MotionControlFB* fb,
     return true;
 }
 
+/* Pressure push/handover decision for this scan (spec 2026-12-05 §4.1),
+ * taken before the reference step. Non-pressure segments never push. */
+static void HYD_ResolvePressurePush(HYD_MotionControlFB* fb,
+                                    const HYD_MotionSegment* segment,
+                                    HYD_BOOL profiled,
+                                    HYD_PressurePushOutput* push) {
+    HYD_PressurePushInput input;
+
+    memset(push, 0, sizeof(*push));
+    if (segment->mode != HYD_MODE_PRESSURE_CLOSED_LOOP) {
+        return;
+    }
+    memset(&input, 0, sizeof(input));
+    input.targetPressure = segment->targetPressure;
+    input.measuredPressure = fb->AXIS_REF.pressure;
+    input.referencePressure = fb->_rampController.rampedPressure;
+    input.minTargetPressure = fb->_params.pressurePushMinBar;
+    input.targetRaised = !fb->_rampController.profileLatched ||
+                         segment->targetPressure > fb->_rampController.transitionTargetPressure;
+    input.allowed = profiled;
+    HYD_PressureController_UpdatePush(&fb->_pressureController, &input, push);
+}
+
 static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
                                                 const HYD_MotionSegment* segment,
                                                 HYD_REAL elapsed,
@@ -2649,6 +2676,8 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
 
     {
         HYD_TIME controllerTime = HYD_GetCurrentSegmentTime(fb);
+        HYD_BOOL profiled;
+        HYD_PressurePushOutput push;
 
         /* Leaving a zero target (CONTINUOUSUPDATE 0 -> T): start the new
          * reference at the measured pressure, not at the old reference left
@@ -2668,13 +2697,24 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
         rampInput.targetPressure = segment->targetPressure;
         rampInput.rampRate = segment->pressureRampRate;
         rampInput.currentTime = controllerTime;
-        if (HYD_ResolvePressureProfileLimits(fb, segment, pressureOutputMax, &profileLimits)) {
-            HYD_RampController_ExecuteProfiledWithDt(
-                &fb->_rampController, &rampInput, &profileLimits,
-                HYD_UseSimulationFixedStep(fb)
-                    ? deltaTime
-                    : controllerTime - fb->_rampController.lastTimestamp,
-                rampOutput);
+        profiled = HYD_ResolvePressureProfileLimits(fb, segment, pressureOutputMax, &profileLimits);
+        HYD_ResolvePressurePush(fb, segment, profiled, &push);
+        if (profiled && push.action == HYD_PRESSURE_PUSH_ACTIVE) {
+            /* Push: the reference sits on the measured pressure. */
+            HYD_RampController_TrackProfiled(&fb->_rampController, &rampInput, &profileLimits,
+                                             push.seedPressure, push.seedRate, rampOutput);
+        } else if (profiled) {
+            HYD_TIME rampDt = HYD_UseSimulationFixedStep(fb)
+                ? deltaTime
+                : controllerTime - fb->_rampController.lastTimestamp;
+            if (push.action == HYD_PRESSURE_PUSH_HANDOVER) {
+                HYD_RampController_HandoverProfiled(&fb->_rampController, &rampInput,
+                                                    &profileLimits, push.seedPressure,
+                                                    push.seedRate,
+                                                    HYD_THRESH_PRESSURE_PUSH_BRAKE_DECEL);
+            }
+            HYD_RampController_ExecuteProfiledWithDt(&fb->_rampController, &rampInput,
+                                                     &profileLimits, rampDt, rampOutput);
         } else if (HYD_UseSimulationFixedStep(fb)) {
             HYD_RampController_ExecuteWithDt(&fb->_rampController, &rampInput, deltaTime, rampOutput);
         } else {
