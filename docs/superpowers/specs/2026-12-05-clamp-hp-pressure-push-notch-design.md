@@ -2,7 +2,7 @@
 
 - 日期：2026-12-05
 - 分支：feature/rbf-pid-industrialization
-- 状态：用户已审阅确认（2026-12-05）。写实施计划时修订两处（rev 2，见 §9）
+- 状态：已实施（2026-12-05，见 docs/superpowers/plans/2026-12-05-clamp-hp-pressure-push-notch.md），待按 §7 上机验证；上机前用新库重新链接，确认 .map 中 .motionAlgoSection = 64,000 B。
 - 用户决策（2026-12-05）：
   - 采用方案 C，即 M7 推进/交接、M6 46 Hz 反馈陷波，配合 kp 0.6、ki 4。
   - 高压步流量上限放宽到 40%（680 rpm）。
@@ -154,7 +154,7 @@
 
 **实现落点：**
 - 推进判断写成压力控制器的一个公开函数，由 `motion_control.c` 在参考轨迹计算前调用。
-- 预置参考轨迹用 `ramp_controller.c` 新增的一个小函数 `HYD_RampController_Seed(...)`。
+- 参考轨迹用 `ramp_controller.c` 新增的两个函数：推进中用 `HYD_RampController_TrackProfiled` 让参考跟随 P；交接时用 `HYD_RampController_HandoverProfiled` 预置参考，并提高斜率上限和减速度。参考延迟线由推进判断函数 `HYD_PressureController_UpdatePush` 在交接拍按斜率填好。
 - 状态：`pushActive`、`pushLagCount` 放在 `HYD_PressureControllerState` 现有的填充字节里；推进判据的变化率 `pushRate` 新增 4 B（见 §5）。
 
 **行为说明（名义对象）：**
@@ -169,6 +169,7 @@
 - 传递函数 N(s) = (s² + 2·0.05·ω·s + ω²)/(s² + 2·0.7·ω·s + ω²)，ω = 2π·fc。用双线性变换并预畸变。中心处衰减约 −23 dB，直流增益为 1。
 - 陷波接在 MA3 之后：库收到的已经是 MA3 压力，陷波只处理 PI 误差使用的那一路。工艺层滤波不改，库里也不再加低通。
 - **只作用于 PI 的误差反馈。** 前馈、dP/dt 估计、推进判断、到压判据仍用原始 P。
+- 陷波只在模型路径（参数 37 > 0）上起作用。参数 37 = 0 时，参数 43 可以写入，但不起作用。
 - 用直接 II 型转置实现：每轴 2 个状态和 4 个系数（b1 = a1，所以只需存 b0、b1、b2、a2）。每拍 5 次乘加。
 - 滤波器**每拍更新**，推进期间也不停，避免交接时出现瞬态。
 - 压力控制器初始化时：
@@ -184,6 +185,8 @@
 |---|---|---|---|---|
 | 43 | `HYD_PARAM_PRESSURE_NOTCH_HZ` | Hz | 0（关） | 46 |
 | 44 | `HYD_PARAM_PRESSURE_PUSH_MIN_BAR` | bar | 0（关） | 60 |
+
+参数 43 只在参数 37 > 0 时起作用（§4.2）。
 
 现场轴参数（`IF iTypePressurePID = 2` 分支）：
 
@@ -209,6 +212,8 @@
 | VALUE5 | 不变：纹波一阶幅值 |
 | VALUE6 | 参数 39 = 0（纹波补偿关闭，二阶幅值无意义）时改为推进状态：0 常规，1 推进；参数 39 > 0 时仍为二阶纹波幅值 |
 
+参数 39 > 0 时，推进拍的 VALUE5 和 VALUE6 读 0，因为推进期间纹波补偿不运行。
+
 上机时据此确认推进何时进入、何时交接。
 
 ## 5. 嵌入式资源
@@ -227,8 +232,8 @@
 | 推进：`pushRate` | +4 B | +4 B |
 | **每轴合计（按计划布局实测头文件）** | **3440 → 3480 B（+40）** | **3168 → 3200 B（+32；+36 中有 4 B 被 8 字节对齐尾部填充吸收）** |
 | **20 轴池** | 69,600 B（主机布局，不代表目标） | **64,000 B，剩 512 B（0.8%）** |
-| 栈 | `HYD_PressureControllerInput` 增加 2 个 `HYD_REAL` | 同左 |
-| 每拍运算（仅启用轴） | 陷波 5 次乘加；推进约 10 次浮点运算 + 3 次比较，没有除法和超越函数 | 同左 |
+| 栈 | 推进输入放在单独的 `HYD_PressurePushInput`（6 个字段），`HYD_PressureControllerInput` 不变 | 同左 |
+| 每拍运算（仅启用轴） | 陷波 5 次乘加；推进约 10 次浮点运算 + 3 次比较。倒数都是常量，每拍没有除法和超越函数。推进判据的变化率滤波在每个压力闭环拍都更新，目标越过门槛时已经稳定 | 同左 |
 
 陷波系数只在初始化时计算一次 `tanf`。
 
@@ -248,12 +253,12 @@
 |---|---|
 | `notch_filter` 单元 | 直流增益为 1；46 Hz 处衰减 ≥ 20 dB，10 Hz 处幅值误差 ≤ 0.5 dB；`Reset(x0)` 后对常值输入无瞬态；fc = 0 直通；输入非有限时滤波器不更新，沿用压力控制器现有的非有限压力处理 |
 | 推进单元（压力控制器） | 参数 44 = 0 时永不进入；目标 15 bar、参数 44 = 60 时不进入（模保）；目标跳到 120 时立即进入，输出等于 `outputMax` 且积分不变；按 D(v) 交接并预置参考；滞后满 15 拍后再次进入，14 拍时不进入；dP/dt ≥ 200 bar/s 时不进入；卸压、目标为零、Stop、段切换时立即退出 |
-| `ramp_controller` | `Seed` 预置压力和斜率，提高斜率上限和减速度，下一拍从预置值继续，不越过目标 |
+| `ramp_controller` | `TrackProfiled` 让参考跟随 P；`HandoverProfiled` 预置压力和斜率，提高斜率上限和减速度，随后从预置值继续，不越过目标 |
 | 参数 | 43/44 的读写往返；43 写入越界值被拒；`HYD_MotionControlFB_Init` 后两者为 0 |
 | 兼容 | 参数 43 = 0 且 44 = 0 时现有全部测试通过；`pressure_replay` 分别用基线提交和新版本回放 `clamp-org-1126`、`hor1121` 的录波，输出逐字节相同。bug3 录波没有 replay 所需的列名，不能直接回放 |
 | FB 闭环 | 新增 `test_pressure_push_closed_loop`：真实 `HYD_MotionControlFB`，单节点对象（ksys 3.8，Kq 1.6 / 2.0 / 2.4）加简化曲肘负载，伺服 4 拍死区 + 1 ms 滞后 + 23.6 krpm/s，MA3 测量。先 15 bar 模保 300 ms，再用 CONTINUOUSUPDATE 改为 120 bar。断言：模保段不推进；44 = 0 时 t100 > 1300 ms（复现问题）；44 = 60 时 t100 ≤ 900 ms，峰值 ≤ 123 bar，±2 bar 调整 ≤ 100 ms |
 | 资源 | `test_fb_pool_budget`（§5），以及 bumpless 测试的新上限 |
-| 仿真工具 | `scripts/pressure_loop_sim.py` 新增 `toggle` 子命令：`--record CSV` 反算曲肘负载表；`--push-min`、`--notch`、增益和流量百分比可调；输出 §3.2 的鲁棒表。C 实现与脚本逻辑逐项对照 |
+| 仿真工具 | `scripts/pressure_loop_sim.py` 新增 `toggle` 子命令：位置参数 `csv`（录波）反算曲肘负载表；`--push-min`、`--notch`、增益和流量百分比可调；输出 §3.2 的鲁棒表。C 实现与脚本逻辑逐项对照 |
 
 ## 7. 上机步骤
 
