@@ -74,33 +74,18 @@ void HYD_RampController_Execute(HYD_RampController* controller, const HYD_RampCo
     HYD_RampController_ExecuteWithDt(controller, input, deltaTime, output);
 }
 
-void HYD_RampController_ExecuteProfiledWithDt(HYD_RampController* controller,
-                                              const HYD_RampControllerInput* input,
-                                              const HYD_RampProfileLimits* limits,
-                                              HYD_TIME deltaTime,
-                                              HYD_RampControllerOutput* output) {
-    HYD_TIME transitionTime;
-    HYD_REAL remaining;
-    HYD_REAL direction;
-    HYD_REAL slopeTarget;
-    HYD_REAL brakingSlope;
-    HYD_REAL maxStep;
+/* Latch the slope bound and the deceleration when forced, on the first call,
+ * or when the target or the transition time changes (including
+ * CONTINUOUSUPDATE live updates). The deceleration depends only on the
+ * automatic bound, so braking does not get weaker when the user asks for a
+ * slow transition. */
+static void HYD_RampController_LatchProfile(HYD_RampController* controller,
+                                            const HYD_RampControllerInput* input,
+                                            const HYD_RampProfileLimits* limits,
+                                            HYD_BOOL force) {
+    HYD_TIME transitionTime = HYD_PressureTimeMsToSeconds(input->rampRate);
 
-    if (controller == NULL || input == NULL || limits == NULL || output == NULL) {
-        return;
-    }
-
-    if (!(deltaTime > 0.0)) { /* also catches NaN */
-        deltaTime = 0.0;
-    }
-    controller->lastTimestamp = input->currentTime;
-
-    /* Latch the slope bound and the deceleration when the target or the
-     * transition time changes (including CONTINUOUSUPDATE live updates).
-     * The deceleration depends only on the automatic bound, so braking does
-     * not get weaker when the user asks for a slow transition. */
-    transitionTime = HYD_PressureTimeMsToSeconds(input->rampRate);
-    if (!controller->profileLatched ||
+    if (force || !controller->profileLatched ||
         input->targetPressure != controller->transitionTargetPressure ||
         transitionTime != controller->transitionDuration) {
         HYD_REAL distance = input->targetPressure - controller->rampedPressure;
@@ -116,6 +101,29 @@ void HYD_RampController_ExecuteProfiledWithDt(HYD_RampController* controller,
             ? slopeBound / limits->brakeTime : 0.0;
         controller->profileLatched = true;
     }
+}
+
+void HYD_RampController_ExecuteProfiledWithDt(HYD_RampController* controller,
+                                              const HYD_RampControllerInput* input,
+                                              const HYD_RampProfileLimits* limits,
+                                              HYD_TIME deltaTime,
+                                              HYD_RampControllerOutput* output) {
+    HYD_REAL remaining;
+    HYD_REAL direction;
+    HYD_REAL slopeTarget;
+    HYD_REAL brakingSlope;
+    HYD_REAL maxStep;
+
+    if (controller == NULL || input == NULL || limits == NULL || output == NULL) {
+        return;
+    }
+
+    if (!(deltaTime > 0.0)) { /* also catches NaN */
+        deltaTime = 0.0;
+    }
+    controller->lastTimestamp = input->currentTime;
+
+    HYD_RampController_LatchProfile(controller, input, limits, false);
 
     if (controller->profileRateLimit <= 0.0 || controller->profileDecel <= 0.0) {
         controller->rampedPressure = input->targetPressure;
@@ -149,4 +157,35 @@ void HYD_RampController_ExecuteProfiledWithDt(HYD_RampController* controller,
 
     output->rampedPressure = controller->rampedPressure;
     output->rampedPressureRate = controller->profileRate;
+}
+
+void HYD_RampController_TrackProfiled(HYD_RampController* controller,
+                                      const HYD_RampControllerInput* input,
+                                      const HYD_RampProfileLimits* limits,
+                                      HYD_REAL pressure, HYD_REAL rate,
+                                      HYD_RampControllerOutput* output) {
+    if (controller == NULL || input == NULL || limits == NULL || output == NULL) {
+        return;
+    }
+    controller->lastTimestamp = input->currentTime;
+    HYD_RampController_LatchProfile(controller, input, limits, false);
+    controller->rampedPressure = pressure;
+    controller->profileRate = rate;
+    output->rampedPressure = pressure;
+    output->rampedPressureRate = rate;
+}
+
+void HYD_RampController_HandoverProfiled(HYD_RampController* controller,
+                                         const HYD_RampControllerInput* input,
+                                         const HYD_RampProfileLimits* limits,
+                                         HYD_REAL pressure, HYD_REAL rate,
+                                         HYD_REAL minDecel) {
+    if (controller == NULL || input == NULL || limits == NULL) {
+        return;
+    }
+    controller->rampedPressure = pressure;
+    HYD_RampController_LatchProfile(controller, input, limits, true);
+    controller->profileRate = rate;
+    if (rate > controller->profileRateLimit) controller->profileRateLimit = rate;
+    if (minDecel > controller->profileDecel) controller->profileDecel = minDecel;
 }

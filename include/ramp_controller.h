@@ -47,5 +47,21 @@ void HYD_RampController_ExecuteProfiledWithDt(HYD_RampController* controller,
                                               const HYD_RampProfileLimits* limits,
                                               HYD_TIME deltaTime,
                                               HYD_RampControllerOutput* output);
+/* Pressure push (spec 2026-12-05 §4.1): latch the target as
+ * ExecuteProfiledWithDt does, then place the reference on pressure with
+ * slope rate. Does not step the reference; the bounds are not raised. */
+void HYD_RampController_TrackProfiled(HYD_RampController* controller,
+                                      const HYD_RampControllerInput* input,
+                                      const HYD_RampProfileLimits* limits,
+                                      HYD_REAL pressure, HYD_REAL rate,
+                                      HYD_RampControllerOutput* output);
+/* Push handover: seed the reference at pressure with slope rate, re-latch
+ * the bounds from there, raise the slope bound to rate and the deceleration
+ * to minDecel. The caller then runs ExecuteProfiledWithDt in the same scan. */
+void HYD_RampController_HandoverProfiled(HYD_RampController* controller,
+                                         const HYD_RampControllerInput* input,
+                                         const HYD_RampProfileLimits* limits,
+                                         HYD_REAL pressure, HYD_REAL rate,
+                                         HYD_REAL minDecel);
 
 #endif /* HYD_RAMP_CONTROLLER_H */

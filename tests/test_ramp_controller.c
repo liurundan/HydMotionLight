@@ -440,6 +440,55 @@ static void test_profile_nan_dt_keeps_reference(void) {
     printf("✓ profile ignores NaN dt\n");
 }
 
+/* ===================== Push / handover (spec 2026-12-05 §4.1) ===================== */
+
+static void test_track_profiled_places_reference_without_stepping(void) {
+    HYD_RampController controller;
+    HYD_RampControllerInput input;
+    HYD_RampControllerOutput output;
+
+    HYD_RampController_Init(&controller, 15.0f, 0.0f);
+    input.targetPressure = 120.0f;
+    input.rampRate = 5.0f;
+    input.currentTime = 0.001f;
+    HYD_RampController_TrackProfiled(&controller, &input, &kProfileLimits, 40.0f, 900.0f, &output);
+
+    assert(output.rampedPressure == 40.0f && output.rampedPressureRate == 900.0f);
+    assert(controller.rampedPressure == 40.0f && controller.profileRate == 900.0f);
+    /* The new target is latched with the normal bound, not the tracked slope. */
+    assert(controller.profileLatched && controller.transitionTargetPressure == 120.0f);
+    assert(controller.profileRateLimit == 600.0f);
+    assert(fabs(controller.profileDecel - 5000.0f) < 1.0e-2f);
+    assert(controller.lastTimestamp == 0.001f);
+    printf("✓ push track: reference on the pressure, bound unchanged\n");
+}
+
+static void test_handover_profiled_seeds_and_brakes_to_target(void) {
+    HYD_RampController controller;
+    HYD_RampControllerInput input;
+    ProfileRun run;
+
+    HYD_RampController_Init(&controller, 15.0f, 0.0f);
+    input.targetPressure = 120.0f;
+    input.rampRate = 5.0f;
+    input.currentTime = 0.0f;
+    /* 60 bar rising at 900 bar/s, above the 600 bar/s bound. */
+    HYD_RampController_HandoverProfiled(&controller, &input, &kProfileLimits, 60.0f, 900.0f, 15000.0f);
+    assert(controller.rampedPressure == 60.0f && controller.profileRate == 900.0f);
+    assert(controller.profileLatched && controller.transitionTargetPressure == 120.0f);
+    assert(controller.profileRateLimit == 900.0f);      /* raised to the seeded slope */
+    assert(controller.profileDecel == 15000.0f);         /* raised to the push brake */
+
+    /* Cruise 33 bar at 900 bar/s (37 ms), brake 60 ms: about 97 ms. */
+    run_profile(&controller, 120.0f, 5.0f, &kProfileLimits, 300, &run);
+    assert(run.maxRef <= 120.0f);
+    assert(run.maxAbsRate <= 900.0f + 1.0e-3f);
+    assert(run.maxAbsRateStep <= 4.0f * 15000.0f * 0.001f);   /* the landing snap to zero slope is ≈ 3.2·a·dt at 15000 bar/s² */
+    assert(run.arrivalStep >= 80 && run.arrivalStep <= 120);
+    assert(controller.rampedPressure == 120.0f);
+    printf("✓ push handover: seeded 60 bar / 900 bar/s, arrival %d ms\n", run.arrivalStep);
+}
+
 int main(void) {
     printf("╔════════════════════════════════════════╗\n");
     printf("║  Pressure Ramp Controller Test Suite  ║\n");
@@ -459,6 +508,8 @@ int main(void) {
     test_legacy_reports_zero_rate();
     test_profile_then_legacy_continues_to_target();
     test_profile_nan_dt_keeps_reference();
+    test_track_profiled_places_reference_without_stepping();
+    test_handover_profiled_seeds_and_brakes_to_target();
 
     printf("\n╔════════════════════════════════════════╗\n");
     printf("║  All tests completed                  ║\n");
