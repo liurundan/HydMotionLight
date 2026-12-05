@@ -589,6 +589,13 @@ typedef HYD_REAL HYD_TIME;
 
 #define HYD_MAX_AXIS_MOTION  20 /* 最大液压轴数量，包括合模、射胶、顶出、座台、中子等 */
 
+/* STM32 目标上 .motionAlgoSection 的容量（motion_interface.c 把
+ * HYD_MotionControlFB_inst[HYD_MAX_AXIS_MOTION] 放在该段）。63 KB = 64,512 B。
+ * 主机端由 tests/test_fb_pool_budget.c 以 -fshort-enums 守护（spec 2026-12-05 §5）。 */
+#ifndef HYD_MOTION_ALGO_SECTION_BYTES
+#define HYD_MOTION_ALGO_SECTION_BYTES (63U * 1024U)
+#endif
+
 #ifndef HYD_MAX_TOGGLE_MECHANISMS
 #define HYD_MAX_TOGGLE_MECHANISMS HYD_MAX_AXIS_MOTION
 #endif
