@@ -606,6 +606,8 @@ typedef enum {
     HYD_PARAM_PRESSURE_LIMIT_KP,        /* L/min per bar; motion-segment pressure-limit PI, 0 uses HYD_THRESH_PRESSURE_LIMIT_PI_KP */
     HYD_PARAM_PRESSURE_LIMIT_KI,        /* L/min per (bar*s); motion-segment pressure-limit PI, 0 uses HYD_THRESH_PRESSURE_LIMIT_PI_KI */
     HYD_PARAM_PRESSURE_RELIEF_SPEED,    /* rpm; reverse pump speed for pressure relief, 0 uses HYD_PRESSURE_RELIEF_SPEED_RATIO x pump speed limit */
+    HYD_PARAM_PRESSURE_NOTCH_HZ,        /* Hz; PI feedback notch centre (spec 2026-12-05 §4.2), model path only (parameter 37 > 0); 0 = off, else [HYD_PRESSURE_NOTCH_MIN_HZ, HYD_PRESSURE_NOTCH_MAX_HZ] */
+    HYD_PARAM_PRESSURE_PUSH_MIN_BAR,    /* bar; pressure push/handover only for targets >= this (spec 2026-12-05 §4.1), 0 = off */
     HYD_PARAM_COUNT
 } HYD_ParameterNumber;
 
@@ -647,6 +649,8 @@ typedef struct {
     HYD_REAL pressureLimitKp;            /* L/min per bar; pressure-limit PI, 0 uses the built-in default */
     HYD_REAL pressureLimitKi;            /* L/min per (bar*s); pressure-limit PI, 0 uses the built-in default */
     HYD_REAL pressureReliefSpeedRpm;     /* rpm; reverse relief pump speed, 0 uses the built-in ratio */
+    HYD_REAL pressureNotchHz;            /* Hz; PI feedback notch, 0 = off */
+    HYD_REAL pressurePushMinBar;         /* bar; push/handover gate, 0 = off */
 } HYD_MotionFBParams;
 
 /* ============================================================================

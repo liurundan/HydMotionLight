@@ -317,7 +317,6 @@ static void test_pressure_relief_speed_parameter_roundtrip_and_validation(void) 
     HYD_MotionControlFB_Init(&fb);
 
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_RELIEF_SPEED, 42, "Relief pump speed is parameter 42");
-    ASSERT_EQ((int)HYD_PARAM_COUNT, 43, "Parameter count follows parameter 42");
 
     ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, &value);
     ASSERT_TRUE(ok, "Relief pump speed should be readable");
@@ -336,6 +335,48 @@ static void test_pressure_relief_speed_parameter_roundtrip_and_validation(void) 
     ASSERT_FLOAT_EQ(value, 300.0f, 0.0f, "Rejected writes keep the last accepted relief speed");
     ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, 0.0f),
                 "Zero relief pump speed should select the built-in ratio");
+}
+
+static void test_pressure_notch_and_push_parameters_roundtrip_and_validation(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+
+    HYD_MotionControlFB_Init(&fb);
+
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_NOTCH_HZ, 43, "Notch centre is parameter 43");
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 44, "Push gate is parameter 44");
+    ASSERT_EQ((int)HYD_PARAM_COUNT, 45, "Parameter count follows parameter 44");
+
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, &value),
+                "Notch centre should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Notch defaults to off");
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, &value),
+                "Push gate should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Push defaults to off");
+
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, 46.0f),
+                "46 Hz should be accepted");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, &value);
+    ASSERT_FLOAT_EQ(value, 46.0f, 0.0f, "Notch centre should round-trip in Hz");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, 19.9f),
+                "Below 20 Hz should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, 200.1f),
+                "Above 200 Hz should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, NAN),
+                "Non-finite notch centre should be rejected");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, &value);
+    ASSERT_FLOAT_EQ(value, 46.0f, 0.0f, "Rejected writes keep 46 Hz");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, 0.0f),
+                "0 should switch the notch off");
+
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 60.0f),
+                "60 bar should be accepted");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, &value);
+    ASSERT_FLOAT_EQ(value, 60.0f, 0.0f, "Push gate should round-trip in bar");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, -1.0f),
+                "Negative push gate should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, INFINITY),
+                "Non-finite push gate should be rejected");
 }
 
 static void test_pressure_controller_type_validation(void) {
@@ -470,6 +511,7 @@ int main(void) {
     test_pressure_model_parameters_roundtrip_and_validation();
     test_pressure_limit_pi_parameters_roundtrip_and_validation();
     test_pressure_relief_speed_parameter_roundtrip_and_validation();
+    test_pressure_notch_and_push_parameters_roundtrip_and_validation();
     test_pressure_controller_type_validation();
     test_write_read_bool_roundtrip();
     test_invalid_param_number();
