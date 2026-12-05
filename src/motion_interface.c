@@ -12,7 +12,7 @@
  * ====================================================================== */
 static HYD_REAL dfCycleTime = 0.001f;  /* 默认周期时间，单位秒；可通过外部接口调整以适配不同PLC扫描周期 */
 
-// 全局静态运动控制数组，STM32指定专用内存段，Win32走默认内存,aligned(8)
+// 全局静态运动控制数组，STM32指定专用内存段,最大63KB，Win32走默认内存,aligned(8)
 static
 #if defined(__GNUC__)
 __attribute__((section(".motionAlgoSection"), aligned(8)))
