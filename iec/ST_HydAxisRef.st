@@ -33,5 +33,7 @@ STRUCT
   rPressureKi            : REAL := 0;
   rPressureLimitKp       : REAL := 0; // 速度段限压 PI 比例增益 L/min/bar（参数 40），0 = 库默认 1.0
   rPressureLimitKi       : REAL := 0; // 速度段限压 PI 积分增益 L/min/(bar·s)（参数 41），0 = 库默认 16
+  rPressureNotchHz       : REAL := 0; // PI 反馈陷波中心频率 Hz（参数 43），锁模 46；0 = 关闭
+  rPressurePushMinBar    : REAL := 0; // 压力推进门槛 bar（参数 44），锁模 60 = 模保后才推进；0 = 关闭
 END_STRUCT;
 END_TYPE

@@ -6,6 +6,7 @@ import unittest
 SOURCE = (Path(__file__).resolve().parents[1] / "iec" / "FB_HydAxis.st").read_text(encoding="utf-8")
 # 保留 CRLF 的原始文本，用于整行精确比对
 SOURCE_RAW = (Path(__file__).resolve().parents[1] / "iec" / "FB_HydAxis.st").read_bytes().decode("utf-8")
+STRUCT_SOURCE = (Path(__file__).resolve().parents[1] / "iec" / "ST_HydAxisRef.st").read_text(encoding="utf-8")
 
 
 class HydAxisTimeContractTest(unittest.TestCase):
@@ -67,6 +68,13 @@ class HydAxisTimeContractTest(unittest.TestCase):
         ):
             self.assertIn(f"IF stHydAxisRef.{field} > 0.0 THEN", SOURCE)
             self.assertIn(f"SetParameter({number}, stHydAxisRef.{field});", SOURCE)
+
+    def test_pressure_push_notch_parameters_contract(self):
+        # spec 2026-12-05 §4.3：0 = 不写，保持库默认关闭
+        for number, field in ((43, "rPressureNotchHz"), (44, "rPressurePushMinBar")):
+            self.assertIn(f"IF stHydAxisRef.{field} > 0.0 THEN", SOURCE)
+            self.assertIn(f"SetParameter({number}, stHydAxisRef.{field});", SOURCE)
+            self.assertIn(f"  {field}", STRUCT_SOURCE)
 
 
 if __name__ == "__main__":

@@ -429,6 +429,13 @@ FUNCTION_BLOCK FB_HydAxis
               IF stHydAxisRef.rPressureIntegralLimit > 0.0 THEN
                 SetParameter(16, stHydAxisRef.rPressureIntegralLimit);
               END_IF;
+              // 锁模高压推进/交接与反馈陷波（spec 2026-12-05）：43 陷波中心 Hz，44 推进门槛 bar；0 = 不写，保持库默认关闭
+              IF stHydAxisRef.rPressureNotchHz > 0.0 THEN
+                SetParameter(43, stHydAxisRef.rPressureNotchHz);
+              END_IF;
+              IF stHydAxisRef.rPressurePushMinBar > 0.0 THEN
+                SetParameter(44, stHydAxisRef.rPressurePushMinBar);
+              END_IF;
               IF iMechBaseClass = 1 THEN
                 iStep := 1;
               ELSE
