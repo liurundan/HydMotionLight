@@ -179,6 +179,9 @@ add_executable(test_fb_pool_budget tests/test_fb_pool_budget.c)
 target_include_directories(test_fb_pool_budget PRIVATE ${HYDRO_INCLUDE_DIRS})
 target_compile_options(test_fb_pool_budget PRIVATE -fshort-enums)
 
+add_executable(test_notch_filter tests/test_notch_filter.c)
+target_link_libraries(test_notch_filter PRIVATE HydroMotionLib)
+
 add_executable(test_fault_recovery tests/test_fault_recovery.c)
 target_link_libraries(test_fault_recovery PRIVATE HydroMotionLib)
 
@@ -306,6 +309,7 @@ add_test(NAME test_stop_immediate_done COMMAND test_stop_immediate_done)
 add_test(NAME test_pressure_stop_output COMMAND test_pressure_stop_output)
 add_test(NAME test_ramp_controller_detailed COMMAND test_ramp_controller)
 add_test(NAME test_fb_pool_budget COMMAND test_fb_pool_budget)
+add_test(NAME test_notch_filter COMMAND test_notch_filter)
 add_test(NAME test_fault_recovery
          COMMAND test_fault_recovery
          WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

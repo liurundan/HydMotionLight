@@ -525,6 +525,24 @@ typedef HYD_REAL HYD_TIME;
     #define HYD_PRESSURE_RELIEF_SPEED_RATIO 0.16f
 #endif
 
+/* --- PI 反馈陷波（src/notch_filter.c；spec 2026-12-05 §4.2） ---
+ * N(s) = (s² + 2·ζn·ω·s + ω²)/(s² + 2·ζd·ω·s + ω²)，双线性变换并在中心频率预畸变。
+ * ζn 决定中心深度（0.05 ≈ −23 dB），ζd 决定宽度。只进入模型路径 PI 的误差。 */
+#ifndef HYD_PRESSURE_NOTCH_DEPTH_ZETA
+    #define HYD_PRESSURE_NOTCH_DEPTH_ZETA 0.05f
+#endif
+#ifndef HYD_PRESSURE_NOTCH_WIDTH_ZETA
+    #define HYD_PRESSURE_NOTCH_WIDTH_ZETA 0.7f
+#endif
+
+/* 参数 43 允许的中心频率（0 = 关闭）。单位：Hz。 */
+#ifndef HYD_PRESSURE_NOTCH_MIN_HZ
+    #define HYD_PRESSURE_NOTCH_MIN_HZ 20.0f
+#endif
+#ifndef HYD_PRESSURE_NOTCH_MAX_HZ
+    #define HYD_PRESSURE_NOTCH_MAX_HZ 200.0f
+#endif
+
 /* --- 泵轴角同步纹波补偿（src/pressure_ripple_comp.c；spec 2026-11-23 §4.5） --- */
 
 /* LMS 学习速率。单位：1/s。 */
