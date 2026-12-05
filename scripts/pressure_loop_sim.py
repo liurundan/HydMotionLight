@@ -995,6 +995,203 @@ def cmd_calibrate(args):
         update_json(args.write, **keys)
 
 
+# ----------------------------------------------------- toggle (clamp HP, spec 2026-12-05)
+# hyd_config.h HYD_THRESH_PRESSURE_PUSH_*
+PUSH_RATE_ALPHA = 0.1
+PUSH_BRAKE_DECEL = 15000.0
+PUSH_MARGIN = 3.0
+PUSH_LAG = 5.0
+PUSH_DWELL = 15
+PUSH_STALL = 200.0
+
+
+class PushController(HoldController):
+    """HoldController + push/handover: mirror of HYD_PressureController_UpdatePush and the
+    motion_control.c reference handling (spec 2026-12-05 §4.1)."""
+
+    def __init__(self, push_min=0.0, **kw):
+        super().__init__(**kw)
+        self.push_min = push_min
+        self.pushing = False
+        self.lag = 0
+        self.v = 0.0
+        self.p_prev = None
+        self.pushes = 0
+
+    def brake_distance(self, v):
+        return v * self.nd * DT + v * v / (2 * PUSH_BRAKE_DECEL) + PUSH_MARGIN
+
+    def latch(self, tgt, force=False):
+        if force or self.latched != tgt:
+            rise, fall = self.bounds(self.kq, tgt)
+            self.lim = rise if tgt >= self.ref else fall
+            self.dec = self.lim / self.brake
+            self.latched = tgt
+
+    def step(self, tgt, pm):
+        if self.p_prev is not None:
+            self.v += PUSH_RATE_ALPHA * ((pm - self.p_prev) / DT - self.v)
+        self.p_prev = pm
+        if self.ref is None:
+            self.ref = pm
+        if not (self.push_min > 0 and tgt >= self.push_min) or tgt < pm or self.relief_on:
+            self.pushing, self.lag = False, 0
+            return super().step(tgt, pm)
+        v = max(self.v, 0.0)
+        room = tgt - pm
+        if not self.pushing:
+            lagging = self.ref - pm > PUSH_LAG and self.v < PUSH_STALL
+            self.lag = min(self.lag + 1, 255) if lagging else 0
+            raised = self.latched is None or tgt > self.latched
+            if not ((raised or self.lag >= PUSH_DWELL) and room > self.brake_distance(v)):
+                return super().step(tgt, pm)
+            self.pushing, self.lag = True, 0
+            self.pushes += 1
+        elif room <= self.brake_distance(v):
+            # Handover: reference led by Td, delay line along the slope, then one normal scan.
+            self.pushing, self.lag = False, 0
+            self.ref = min(pm + v * self.nd * DT, tgt)
+            self.latch(tgt, force=True)
+            self.rate = v
+            self.lim = max(self.lim, v)
+            self.dec = max(self.dec, PUSH_BRAKE_DECEL)
+            self.dl = [min(pm + v * j * DT, tgt) for j in range(self.nd)]
+            return super().step(tgt, pm)
+        # Push scan: reference on P, flow cap, integral held; the notch keeps running.
+        self.latch(tgt)
+        if self.notch:
+            self.notch(pm)
+        self.ref, self.rate, self.dl, self.prev_ref = pm, v, None, pm
+        return self.omax * self.g
+
+
+def toggle_record(path, hp, lp):
+    """Back-compute the toggle stroke (pump revolutions) and the load pressure from the first
+    lp -> hp step of a recording (columns *uiPresCmd, *rActPressure, *rActPosition, *PUMPSPEED
+    in 10 rpm counts). Motion flow = request 5 scans earlier − leak − compressibility."""
+    rows = np.genfromtxt(path, delimiter=",", names=True, encoding="utf-8-sig")
+    col = lambda key: rows[[n for n in rows.dtype.names if key in n][0]]
+    cmd, p, x, req = col("uiPresCmd"), col("rActPressure"), col("rActPosition"), col("PUMPSPEED") * 10.0
+    k0 = next(i for i in range(1, len(cmd)) if cmd[i - 1] == lp and cmd[i] == hp)
+    first = k0 + int(np.flatnonzero(p[k0:] >= hp)[0])
+    lock = k0 + int(np.flatnonzero(x[k0:] <= 0.0)[0])
+    valley = lock + int(np.argmin(p[lock:first]))
+    pl = PLANT
+    smooth = np.convolve(p, np.ones(5) / 5, mode="same")
+    kq = np.interp(p, pl["kq_p"], pl["kq_fwd"])
+    motion = np.roll(req, int(pl["servo_dead_ms"]) + 1) - p / pl["ksys"] - np.gradient(smooth) / DT / kq
+    q = np.clip(motion[k0:valley + 1], 0.0, None)
+    return dict(p=p[k0:valley + 1], q=q, s=np.cumsum(q) * DT / 60.0, p0=float(p[k0]), n0=float(req[k0]),
+                recorded=p[k0:k0 + 3000])
+
+
+def toggle_table(rec, rm):
+    s_lock = float(rec["s"][-1])
+    grid = np.linspace(0.0, s_lock, 400)
+    load = rec["p"] - rm * np.convolve(rec["q"], np.ones(9) / 9, mode="same")
+    return grid, np.interp(grid, rec["s"], np.clip(load, 0.0, None)), s_lock
+
+
+class TogglePlant(Plant):
+    """Two-node clamp plant + double-toggle stroke sink (spec 2026-12-05 §3.1): the cylinder
+    swallows q = max(0, P − Pload(s))/Rm rpm until the stroke s (pump revolutions) reaches the
+    lock-up; the stick-slip is armed only after lock-up."""
+
+    def __init__(self, rec, rm=0.01, load=1.0, **kw):
+        super().__init__(p0=rec["p0"], **kw)
+        if not self.fp > 0.0:
+            raise SystemExit("toggle needs a two-node plant (res_fp), e.g. --plant scripts/plants/clamp-org-1126.json")
+        self.grid, table, self.s_lock = toggle_table(rec, rm)
+        self.load = table * load
+        self.rm = rm
+        self.s = 0.0
+        self.lock_slip_cc = self.slip_cc
+        self.slip_cc = 0.0
+        self.lock_slip_armed = True
+        self.n = rec["n0"]
+        self.line = [rec["n0"]] * len(self.line)
+
+    def sink(self, h):
+        if self.s >= self.s_lock:
+            return 0.0
+        q = max(0.0, self.P - float(np.interp(self.s, self.grid, self.load))) / self.rm
+        return min(q, (self.s_lock - self.s) * 60.0 / h)
+
+    def step_two_node(self):
+        h = DT / 10
+        for _ in range(10):
+            ct = 1.0 / self.kq(self.P, self.n - self.P / self.ksys)
+            c1 = ct / (1.0 + self.res_r)
+            c2 = ct - c1
+            inertia = 1.0 / (self.res_wz ** 2 * c2)
+            resistance = 2.0 * self.res_zz * self.res_wz * inertia
+            q_m = self.sink(h)
+            self.s += q_m * h / 60.0
+            self.q += (self.P - self.P2 - resistance * self.q) / inertia * h
+            self.P = max(0.0, self.P + (self.n - q_m - self.q - self.P / self.ksys) / c1 * h)
+            self.P2 += self.q / c2 * h
+            if self.s >= self.s_lock and self.lock_slip_armed and self.P2 >= self.slip_p:
+                self.lock_slip_armed = False
+                self.P2 = max(0.0, self.P2 - self.lock_slip_cc * self.rpm_s_per_cc / c2)
+
+
+def toggle_robust():
+    d1 = int(PLANT["servo_dead_ms"]) + 1
+    return [("nominal", {}), ("Rm x3", dict(rm=0.03)), ("load +8%", dict(load=1.08)),
+            ("load -8%", dict(load=0.92)), ("Kq x0.85", dict(kq_scale=0.85)),
+            ("Kq x1.15 +1 ms", dict(kq_scale=1.15, dead=d1)),
+            ("zeta x0.7 Kq x1.15 +1 ms", dict(zeta_scale=0.7, kq_scale=1.15, dead=d1)),
+            ("ksys 3.5", dict(ksys=3.5)), ("ksys 4.1", dict(ksys=4.1)), ("slip x1.6", dict(slip_scale=1.6))]
+
+
+def toggle_metrics(P, T):
+    hit = np.flatnonzero(P >= T)
+    if not hit.size:
+        return None
+    f = int(hit[0])
+    out2 = np.flatnonzero(np.abs(P[f:] - T) > 2.0)
+    out1 = np.flatnonzero(np.abs(P[f:] - T) > 1.0)
+    return dict(valley=200 + int(np.argmin(P[200:f])) if f > 220 else -1, t100=f, peak=float(P[f:].max()),
+                s2=int(out2[-1] + 1) if out2.size else 0, s1=int(out1[-1] + 1) if out1.size else 0,
+                low=float(P[f:].min()))
+
+
+def cmd_toggle(args):
+    PLANT["g"] = args.gain
+    rec = toggle_record(args.csv, args.hp, args.lp)
+    m = toggle_metrics(rec["recorded"], args.hp)
+    print("recording: t100 %d ms, valley %d ms, peak %.2f bar; stroke to lock-up %.2f pump rev" % (
+        m["t100"], m["valley"], m["peak"], rec["s"][-1]))
+    cap = args.flow_pct / 100.0 * args.pump_max / args.gain
+    print("config: kq %.2f ksys %.2f kp %.2f ki %.2f ilim %.2f flow %.0f %% (%.0f rpm) notch %g Hz push-min %g bar i0 %.2f" % (
+        args.kq, args.ksys, args.kp, args.ki, args.ilim, args.flow_pct, cap * args.gain, args.notch, args.push_min, args.i0))
+    rows = []
+    for label, kw in toggle_robust():
+        ctrl = PushController(push_min=args.push_min, kq=args.kq, ksys=args.ksys, kp=args.kp, ki=args.ki,
+                              ilim=args.ilim, out_max=cap, relief=-args.relief_rpm / args.gain, brake=args.brake,
+                              fix=True, notch=args.notch)
+        ctrl.ref = ctrl.tgt = ctrl.latched = ctrl.prev_ref = args.lp
+        ctrl.dl = [args.lp] * ctrl.nd
+        ctrl.I = args.i0
+        plant = TogglePlant(rec, **kw)
+        P = np.zeros(args.ms)
+        for k in range(args.ms):
+            plant.step(ctrl.step(args.hp, plant.meas()))
+            P[k] = plant.meas()
+        r = toggle_metrics(P, args.hp)
+        rows.append(r)
+        print("  %-26s %s" % (label, "never reaches %g bar" % args.hp if r is None else
+              "valley %4d  t100 %4d  peak %6.2f  settle ±2 %3d  ±1 %3d  low %6.2f  pushes %d" % (
+                  r["valley"], r["t100"], r["peak"], r["s2"], r["s1"], r["low"], ctrl.pushes)))
+    if any(r is None for r in rows):
+        print("verdict: FAIL (some plants never reach the target)")
+        return
+    w = {key: max(r[key] for r in rows) for key in ("t100", "peak", "s2")}
+    ok = w["t100"] <= 1000 and w["peak"] <= args.hp + 5.0 and w["s2"] <= 100
+    print("worst: t100 %d ms, peak %.2f bar, settle ±2 bar %d ms -> %s (targets 1000 ms / +5 bar / 100 ms)" % (
+        w["t100"], w["peak"], w["s2"], "PASS" if ok else "FAIL"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--plant", help="plant JSON (pressure_plant_ident.py ident --json); default inject-org-1126")
@@ -1107,6 +1304,26 @@ def main():
     p.add_argument("--max-nfev", type=int, default=60)
     p.add_argument("--write", help="store kq_p / kq_fwd / kq_rev (/ slip) in this plant JSON")
     p.set_defaults(func=cmd_calibrate)
+
+    p = sub.add_parser("toggle", help="clamp HP with a double-toggle stroke, push/handover (spec 2026-12-05)")
+    p.add_argument("csv", help="VOFA recording with *uiPresCmd, *rActPressure, *rActPosition, *PUMPSPEED")
+    p.add_argument("--hp", type=float, default=120.0, help="high-pressure target [bar]")
+    p.add_argument("--lp", type=float, default=15.0, help="mould-protection target before the step [bar]")
+    p.add_argument("--kq", type=float, default=2.0, help="parameter 37 [bar/s/rpm]")
+    p.add_argument("--ksys", type=float, default=3.8, help="parameter 34 [bar/rpm]")
+    p.add_argument("--kp", type=float, default=0.6)
+    p.add_argument("--ki", type=float, default=4.0)
+    p.add_argument("--ilim", type=float, default=0.5, help="parameter 16 [L/min]")
+    p.add_argument("--flow-pct", type=float, default=40.0, help="FLOWLIMITPERCENT of the HP step")
+    p.add_argument("--notch", type=float, default=46.0, help="parameter 43 [Hz]; 0 = off")
+    p.add_argument("--push-min", type=float, default=60.0, help="parameter 44 [bar]; 0 = off")
+    p.add_argument("--relief-rpm", type=float, default=300.0, help="parameter 42 [rpm]")
+    p.add_argument("--brake", type=float, default=0.12, help="reference brake time [s] (parameter 38 = 0)")
+    p.add_argument("--gain", type=float, default=1000.0 / (50.0 * 0.95), help="rpm per L/min (105: 50 cc, 0.95)")
+    p.add_argument("--pump-max", type=float, default=1700.0, help="pump maximum speed [rpm]")
+    p.add_argument("--i0", type=float, default=0.0, help="integral carried in from the LP step [L/min]")
+    p.add_argument("--ms", type=int, default=3000, help="HP step length [ms]")
+    p.set_defaults(func=cmd_toggle)
 
     args = ap.parse_args()
     load_plant(args.plant)
