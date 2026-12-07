@@ -479,15 +479,16 @@ FUNCTION_BLOCK FB_HydAxis
               bCmdExecute := FALSE;
               bDone := FALSE;
               iStep := 100;
-          ELSIF bRestartPending THEN
-              uiStartMode := uiActiveMode;
           ELSIF rTrigStart.Q AND uiMode >= 1 AND uiMode <= 3 THEN
+              uiStartMode := uiMode;
               IF uiMode = uiActiveMode THEN
                   bRestartPending := TRUE;
                   iStep := 105;
               ELSE
-                  uiStartMode := uiMode;
+                  bRestartPending := FALSE;
               END_IF;
+          ELSIF bRestartPending THEN
+              bCmdExecute := TRUE;
           END_IF;
 
       200: // 正常停止
@@ -534,7 +535,7 @@ FUNCTION_BLOCK FB_HydAxis
   rPos  := UDINT_TO_REAL(udiPos)*0.01;  //位置设定
   iDir := uiDir;
 
-  // 曲肘轴：段启动沿锁存本段模式与速度标尺。
+  // 曲肘轴：在仲裁通过的外部 Start 沿锁存本段模式与速度标尺。
   //  百分比模式（MoveContinuousAbsolute）：标尺取目标点泵满流量速度，rEndVel = 目标点处 uiEndSpd% 流量的速度；
   //  旧模式：标尺取本段区间最坏速比处泵满流量速度（MoveVelocity 始终用旧模式）。
   IF uiStartMode <> 0 THEN
@@ -553,7 +554,9 @@ FUNCTION_BLOCK FB_HydAxis
       IF bScaleOk THEN
           uiActiveMode := uiStartMode;
           bCmdExecute := TRUE;
-          iStep := 100;
+          IF iStep <> 105 THEN
+              iStep := 100;
+          END_IF;
       ELSE
           bAlarm := TRUE;
           dwAlarmID := fbMaxVel.ERRORID;
@@ -639,8 +642,9 @@ FUNCTION_BLOCK FB_HydAxis
           3: bMotionAccepted := fbPresHdl.Busy AND NOT fbPresHdl.Error;
       END_CASE;
   END_IF;
+  // 本拍若因新的 Start 进入 105，保留下一次同模式换段。
   IF bMotionAccepted THEN
-      bRestartPending := FALSE;
+      bRestartPending := (iStep = 105);
       bPositionOwned := bMoveRising;
       bZeroEndOwned := bPositionOwned AND (ABS(rEndVel) <= 0.001);
       bStoppedLatched := FALSE;

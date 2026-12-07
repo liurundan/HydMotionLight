@@ -44,6 +44,38 @@ class HydAxisTimeContractTest(unittest.TestCase):
             r"ELSIF bRestartPending THEN",
         )
 
+    def test_fresh_start_is_processed_before_pending_restart(self):
+        running = SOURCE.split("      100, 105:", 1)[1].split("      200:", 1)[0]
+        self.assertRegex(
+            running,
+            r"(?s)ELSIF iStep = 105 THEN.*?"
+            r"ELSIF rTrigStart\.Q AND uiMode >= 1 AND uiMode <= 3 THEN\s*"
+            r"uiStartMode := uiMode;\s*"
+            r"IF uiMode = uiActiveMode THEN\s*"
+            r"bRestartPending := TRUE;\s*iStep := 105;.*?"
+            r"ELSIF bRestartPending THEN\s*bCmdExecute := TRUE;",
+        )
+
+    def test_accepting_motion_preserves_a_freshly_queued_same_mode_restart(self):
+        self.assertRegex(
+            SOURCE,
+            r"IF bMotionAccepted THEN\s*"
+            r"bRestartPending := \(iStep = 105\);",
+        )
+        self.assertRegex(
+            SOURCE,
+            r"IF bScaleOk THEN\s*uiActiveMode := uiStartMode;\s*bCmdExecute := TRUE;\s*"
+            r"IF iStep <> 105 THEN\s*iStep := 100;",
+        )
+
+    def test_pending_restart_reuses_scale_sampled_on_external_start(self):
+        self.assertNotIn("uiStartMode := uiActiveMode;", SOURCE)
+        self.assertRegex(
+            SOURCE,
+            r"IF uiStartMode <> 0 THEN\s*bScaleOk := TRUE;\s*"
+            r"bFlowPctSeg := bFlowPctMode AND iMechBaseClass = 1 AND uiStartMode = 1;",
+        )
+
     def test_losing_start_cannot_change_motion_scale(self):
         self.assertRegex(SOURCE, r"IF uiStartMode <> 0 THEN\s+bScaleOk := TRUE;")
 
