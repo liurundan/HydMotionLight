@@ -5307,7 +5307,17 @@ HYD_BOOL HYD_MotionControlFB_ConsumeDirectTicketCompleted(HYD_MotionControlFB* f
         return false;
     }
 
-    /* Legacy WORD callers consume once. Keep the full receipt for its V2 owner. */
+    /* Legacy WORD callers (V1 _EXEC_ID, uint16_t) consume once so a second V1
+     * FB instance polling the same completed receipt gets COMMANDABORTED rather
+     * than a spurious Done signal. The full 32-bit ticket is kept so the V2
+     * owner (which matches by COMMANDID, not _EXEC_ID) can still read its own
+     * result after a V1 caller has consumed.
+     *
+     * 16-bit wrap-around note: after 65535 AdvanceExecutionId calls the low
+     * 16 bits of _executionId repeat a previous value. In practice the V1
+     * _EXEC_ID is zeroed when BUSY clears (Done or COMMANDABORTED), so a live
+     * V1 FB cannot hold a stale non-zero _EXEC_ID across 65535 direct commands.
+     * This is documented here rather than guarded in code (YAGNI). */
     fb->_directCompletedTicket.consumed = true;
     return true;
 }

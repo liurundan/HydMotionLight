@@ -71,21 +71,21 @@ static HYD_STOP new_stop(int axis, IEC_UDINT expected_id) {
 
 static HYD_MOVECONTINUOUSABSOLUTE start_sustain(int axis) {
     HYD_MOVECONTINUOUSABSOLUTE move = new_move(axis, 10.0f, 10.0f);
-    __mcl_cmd_MoveContinuousAbsolute(&move);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&move);
     IEC_UDINT id = IEC_VAL(move.COMMANDID);
     assert(id != 0u && IEC_VAL(move.BUSY));
     assert_owner(axis, id, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
 
     for (int scan = 0; scan < MAX_SCANS && !IEC_VAL(move.INENDVELOCITY); ++scan) {
         __HydMotion_framework_Publish();
-        __mcl_cmd_MoveContinuousAbsolute(&move);
+        __mcl_cmd_MoveContinuousAbsolute_v2(&move);
         assert(IEC_VAL(move.COMMANDID) == id);
         assert(!IEC_VAL(move.ERROR) && !IEC_VAL(move.COMMANDABORTED));
     }
     assert(IEC_VAL(move.POSITIONREACHED) && IEC_VAL(move.INENDVELOCITY));
     for (int scan = 0; scan < 5; ++scan) {
         __HydMotion_framework_Publish();
-        __mcl_cmd_MoveContinuousAbsolute(&move);
+        __mcl_cmd_MoveContinuousAbsolute_v2(&move);
         assert(IEC_VAL(move.COMMANDID) == id);
         assert_owner(axis, id, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
     }
@@ -95,7 +95,7 @@ static HYD_MOVECONTINUOUSABSOLUTE start_sustain(int axis) {
 static IEC_UDINT remove_move_execute(int axis, HYD_MOVECONTINUOUSABSOLUTE* move) {
     IEC_UDINT id = IEC_VAL(move->COMMANDID);
     IEC_VAL(move->EXECUTE) = false;
-    __mcl_cmd_MoveContinuousAbsolute(move);
+    __mcl_cmd_MoveContinuousAbsolute_v2(move);
     assert(IEC_VAL(move->COMMANDID) == 0u);
     __HydMotion_framework_Publish();
     assert_owner(axis, id, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
@@ -123,7 +123,7 @@ static void test_stale_stop_leaves_replacement_move_running(bool wrap_word) {
         core->_executionId = first_id + UINT16_MAX - 1u;
     }
     HYD_MOVECONTINUOUSABSOLUTE replacement = new_move(axis, 100.0f, 10.0f);
-    __mcl_cmd_MoveContinuousAbsolute(&replacement);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&replacement);
     IEC_UDINT replacement_id = IEC_VAL(replacement.COMMANDID);
     assert(replacement_id != 0u && replacement_id != first_id);
     if (wrap_word) {
@@ -131,15 +131,15 @@ static void test_stale_stop_leaves_replacement_move_running(bool wrap_word) {
     }
 
     HYD_STOP stale = new_stop(axis, first_id);
-    __mcl_cmd_Stop(&stale);
+    __mcl_cmd_Stop_v2(&stale);
     for (int scan = 0; scan < 10; ++scan) {
         assert_rejected_stop(&stale);
         assert_owner(axis, replacement_id, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
         assert(IEC_VAL(replacement.BUSY));
         assert(!IEC_VAL(replacement.COMMANDABORTED) && !IEC_VAL(replacement.ERROR));
         __HydMotion_framework_Publish();
-        __mcl_cmd_MoveContinuousAbsolute(&replacement);
-        __mcl_cmd_Stop(&stale);
+        __mcl_cmd_MoveContinuousAbsolute_v2(&replacement);
+        __mcl_cmd_Stop_v2(&stale);
     }
 }
 
@@ -163,13 +163,13 @@ static void test_stale_stop_leaves_velocity_owner_running(void) {
     assert(IEC_VAL(status.COMMANDKIND) == HYD_DIRECT_CMD_MOVE_VELOCITY);
 
     HYD_STOP stale = new_stop(axis, first_id);
-    __mcl_cmd_Stop(&stale);
+    __mcl_cmd_Stop_v2(&stale);
     for (int scan = 0; scan < 200; ++scan) {
         assert_rejected_stop(&stale);
         assert_owner(axis, velocity_id, HYD_DIRECT_CMD_MOVE_VELOCITY);
         __HydMotion_framework_Publish();
         __mcl_cmd_MoveVelocity(&velocity);
-        __mcl_cmd_Stop(&stale);
+        __mcl_cmd_Stop_v2(&stale);
         assert(IEC_VAL(velocity.BUSY) && IEC_VAL(velocity.ACTIVE));
         assert(!IEC_VAL(velocity.COMMANDABORTED) && !IEC_VAL(velocity.ERROR));
     }
@@ -187,40 +187,40 @@ static void test_stop_reports_only_its_own_completion(bool poll_while_replacemen
     HYD_MOVECONTINUOUSABSOLUTE move = start_sustain(axis);
     IEC_UDINT move_id = IEC_VAL(move.COMMANDID);
     HYD_STOP first = new_stop(axis, move_id);
-    __mcl_cmd_Stop(&first);
+    __mcl_cmd_Stop_v2(&first);
     IEC_UDINT first_id = IEC_VAL(first.COMMANDID);
     assert(first_id != 0u && first_id != move_id && IEC_VAL(first.BUSY));
     assert_owner(axis, first_id, HYD_DIRECT_CMD_STOP);
 
     __HydMotion_framework_Publish();
-    __mcl_cmd_MoveContinuousAbsolute(&move);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&move);
     assert(IEC_VAL(move.COMMANDABORTED) && !IEC_VAL(move.BUSY));
     assert(IEC_VAL(move.COMMANDID) == move_id);
-    __mcl_cmd_Stop(&first);
+    __mcl_cmd_Stop_v2(&first);
     assert(IEC_VAL(first.BUSY) && !IEC_VAL(first.DONE) && !IEC_VAL(first.COMMANDABORTED));
 
     HYD_STOP replacement = new_stop(axis, 0u);
-    __mcl_cmd_Stop(&replacement);
+    __mcl_cmd_Stop_v2(&replacement);
     IEC_UDINT replacement_id = IEC_VAL(replacement.COMMANDID);
     assert(replacement_id != 0u && replacement_id != first_id && IEC_VAL(replacement.BUSY));
     assert_owner(axis, replacement_id, HYD_DIRECT_CMD_STOP);
     if (poll_while_replacement_busy) {
-        __mcl_cmd_Stop(&first);
+        __mcl_cmd_Stop_v2(&first);
         assert_preempted_stop(&first, first_id);
     }
 
     for (int scan = 0; scan < MAX_SCANS && !IEC_VAL(replacement.DONE); ++scan) {
         __HydMotion_framework_Publish();
-        __mcl_cmd_Stop(&replacement);
+        __mcl_cmd_Stop_v2(&replacement);
         assert(IEC_VAL(replacement.COMMANDID) == replacement_id);
         assert(!IEC_VAL(replacement.ERROR) && !IEC_VAL(replacement.COMMANDABORTED));
     }
     assert(IEC_VAL(replacement.DONE) && !IEC_VAL(replacement.BUSY));
     assert_owner(axis, replacement_id, HYD_DIRECT_CMD_STOP);
-    __mcl_cmd_Stop(&first);
+    __mcl_cmd_Stop_v2(&first);
     assert_preempted_stop(&first, first_id);
     IEC_VAL(first.EXECUTE) = false;
-    __mcl_cmd_Stop(&first);
+    __mcl_cmd_Stop_v2(&first);
     assert(IEC_VAL(first.COMMANDID) == 0u && !IEC_VAL(first.COMMANDABORTED));
 }
 
@@ -238,30 +238,30 @@ static void test_immediate_stop_keeps_the_completed_move_owner(bool replace_befo
     int axis = create_axis(false, false);
     set_position(axis, 0.0f);
     HYD_MOVECONTINUOUSABSOLUTE move = new_move(axis, 1.0f, 0.0f);
-    __mcl_cmd_MoveContinuousAbsolute(&move);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&move);
     IEC_UDINT id = IEC_VAL(move.COMMANDID);
     assert(id != 0u);
     __HydMotion_framework_Publish();
 
     /* Only the Stop rising edge processes the newly staged feedback. */
     set_position(axis, 1.0f);
-    __mcl_cmd_MoveContinuousAbsolute(&move);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&move);
     assert(IEC_VAL(move.BUSY) && !IEC_VAL(move.INENDVELOCITY));
     HYD_STOP stop = new_stop(axis, id);
-    __mcl_cmd_Stop(&stop);
+    __mcl_cmd_Stop_v2(&stop);
     assert(IEC_VAL(stop.DONE) && !IEC_VAL(stop.BUSY) && !IEC_VAL(stop.ERROR));
     assert(IEC_VAL(stop.COMMANDID) == 0u && !IEC_VAL(stop.COMMANDABORTED));
     assert_owner(axis, id, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
 
     if (replace_before_poll) {
         HYD_MOVECONTINUOUSABSOLUTE replacement = new_move(axis, 100.0f, 10.0f);
-        __mcl_cmd_MoveContinuousAbsolute(&replacement);
+        __mcl_cmd_MoveContinuousAbsolute_v2(&replacement);
         IEC_UDINT replacement_id = IEC_VAL(replacement.COMMANDID);
         assert(replacement_id != 0u && replacement_id != id && IEC_VAL(replacement.BUSY));
         assert_owner(axis, replacement_id, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
     }
 
-    __mcl_cmd_MoveContinuousAbsolute(&move);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&move);
     assert(IEC_VAL(move.COMMANDID) == id);
     assert(IEC_VAL(move.POSITIONREACHED) && IEC_VAL(move.INENDVELOCITY));
     assert(!IEC_VAL(move.BUSY) && !IEC_VAL(move.COMMANDABORTED) && !IEC_VAL(move.ERROR));
@@ -275,7 +275,7 @@ static void test_word_completion_consume_preserves_the_wide_move_completion(void
     set_position(axis, 0.0f);
 
     HYD_MOVECONTINUOUSABSOLUTE move = new_move(axis, 1.0f, 0.0f);
-    __mcl_cmd_MoveContinuousAbsolute(&move);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&move);
     IEC_UDINT id = IEC_VAL(move.COMMANDID);
     uint16_t word = (uint16_t)id;
     HYD_DirectCommandKind kind = HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE;
@@ -292,7 +292,7 @@ static void test_word_completion_consume_preserves_the_wide_move_completion(void
     assert(!HYD_MotionControlFB_WasDirectTicketCompleted(core, word, kind));
     assert(!HYD_MotionControlFB_ConsumeDirectTicketCompleted(core, word, kind));
 
-    __mcl_cmd_MoveContinuousAbsolute(&move);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&move);
     assert(IEC_VAL(move.COMMANDID) == id && !IEC_VAL(move.BUSY));
     assert(IEC_VAL(move.POSITIONREACHED) && IEC_VAL(move.INENDVELOCITY));
     assert(!IEC_VAL(move.COMMANDABORTED) && !IEC_VAL(move.ERROR));
@@ -329,11 +329,11 @@ static void test_reset_does_not_reissue_a_previous_id(void) {
     assert_owner(axis, 0u, HYD_DIRECT_CMD_NONE);
 
     HYD_MOVECONTINUOUSABSOLUTE replacement = new_move(axis, 100.0f, 10.0f);
-    __mcl_cmd_MoveContinuousAbsolute(&replacement);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&replacement);
     IEC_UDINT new_id = IEC_VAL(replacement.COMMANDID);
     assert(new_id != 0u && new_id != old_id);
     HYD_STOP stale = new_stop(axis, old_id);
-    __mcl_cmd_Stop(&stale);
+    __mcl_cmd_Stop_v2(&stale);
     assert_rejected_stop(&stale);
     assert_owner(axis, new_id, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
 }
@@ -366,16 +366,144 @@ static void test_recipe_does_not_advertise_a_direct_owner(void) {
     assert_owner(axis, 0u, HYD_DIRECT_CMD_NONE);
 
     HYD_STOP stale = new_stop(axis, previous_id);
-    __mcl_cmd_Stop(&stale);
+    __mcl_cmd_Stop_v2(&stale);
     assert_rejected_stop(&stale);
     __HydMotion_framework_Publish();
     __mcl_cmd_MoveProfile(&profile);
     assert(IEC_VAL(profile.ACTIVE) && !IEC_VAL(profile.COMMANDABORTED));
 
     HYD_STOP stop = new_stop(axis, 0u);
-    __mcl_cmd_Stop(&stop);
+    __mcl_cmd_Stop_v2(&stop);
     assert(IEC_VAL(stop.BUSY) && IEC_VAL(stop.COMMANDID) != 0u);
     assert_owner(axis, IEC_VAL(stop.COMMANDID), HYD_DIRECT_CMD_STOP);
+}
+
+/* V1 struct layouts match motion_interface.c (HYD_STOP_V1, HYD_MOVECONTINUOUSABSOLUTE_V1).
+ * Declared here so the test can call the undecorated V1 ABI symbols directly. */
+#undef __mcl_cmd_Stop
+#undef __mcl_cmd_MoveContinuousAbsolute
+extern void __mcl_cmd_Stop(void *legacy);
+extern void __mcl_cmd_MoveContinuousAbsolute(void *legacy);
+
+typedef struct {
+    __DECLARE_VAR(BOOL,EN)
+    __DECLARE_VAR(BOOL,ENO)
+    __DECLARE_VAR(SINT,AXISID)
+    __DECLARE_VAR(BOOL,EXECUTE)
+    __DECLARE_VAR(REAL,DECELERATION)
+    __DECLARE_VAR(BOOL,DONE)
+    __DECLARE_VAR(BOOL,BUSY)
+    __DECLARE_VAR(BOOL,COMMANDABORTED)
+    __DECLARE_VAR(BOOL,ERROR)
+    __DECLARE_VAR(WORD,ERRORID)
+    __DECLARE_VAR(BOOL,EXECUTE0)
+    __DECLARE_VAR(BOOL,DONE0)
+    __DECLARE_VAR(BOOL,ACTIVE0)
+    __DECLARE_VAR(BOOL,_PENDING)
+} TEST_STOP_V1;
+
+typedef struct {
+    __DECLARE_VAR(BOOL,EN)
+    __DECLARE_VAR(BOOL,ENO)
+    __DECLARE_VAR(SINT,AXISID)
+    __DECLARE_VAR(BOOL,EXECUTE)
+    __DECLARE_VAR(REAL,POSITION)
+    __DECLARE_VAR(REAL,VELOCITY)
+    __DECLARE_VAR(REAL,ENDVELOCITY)
+    __DECLARE_VAR(SINT,ENDVELOCITYDIRECTION)
+    __DECLARE_VAR(REAL,ACCELERATION)
+    __DECLARE_VAR(REAL,DECELERATION)
+    __DECLARE_VAR(REAL,JERK)
+    __DECLARE_VAR(SINT,DIRECTION)
+    __DECLARE_VAR(BOOL,ADAPTENDVELTOAVOIDOVERSHOOT)
+    __DECLARE_VAR(REAL,PRESSURELIMIT)
+    __DECLARE_VAR(REAL,PUMPFLOWPERCENT)
+    __DECLARE_VAR(BOOL,INENDVELOCITY)
+    __DECLARE_VAR(BOOL,POSITIONREACHED)
+    __DECLARE_VAR(BOOL,BUSY)
+    __DECLARE_VAR(BOOL,COMMANDABORTED)
+    __DECLARE_VAR(BOOL,ERROR)
+    __DECLARE_VAR(WORD,ERRORID)
+    __DECLARE_VAR(BOOL,EXECUTE0)
+    __DECLARE_VAR(BOOL,INENDVELOCITY0)
+    __DECLARE_VAR(BOOL,POSITIONREACHED0)
+    __DECLARE_VAR(BOOL,_PENDING)
+    __DECLARE_VAR(WORD,_EXEC_ID)
+} TEST_MCA_V1;
+
+/* Defect 1: V1 Stop (trackOwner=false) must report COMMANDABORTED when a new
+ * command takes the axis while the Stop is decelerating, not hang BUSY forever. */
+static void test_v1_stop_preempted_during_decel_reports_aborted(void) {
+    int axis = create_axis(true, false);
+    HYD_MOVECONTINUOUSABSOLUTE sustain = start_sustain(axis);
+    IEC_UDINT move_id = IEC_VAL(sustain.COMMANDID);
+
+    TEST_STOP_V1 v1stop = {0};
+    IEC_VAL(v1stop.EN) = true;
+    IEC_VAL(v1stop.EXECUTE) = true;
+    IEC_VAL(v1stop.AXISID) = axis;
+    IEC_VAL(v1stop.DECELERATION) = 200.0f;
+    __mcl_cmd_Stop(&v1stop);
+    assert(IEC_VAL(v1stop.BUSY) && !IEC_VAL(v1stop.DONE));
+
+    /* Preempt with a new Move while V1 Stop is decelerating. */
+    __HydMotion_framework_Publish();
+    HYD_MOVECONTINUOUSABSOLUTE replacement = new_move(axis, 100.0f, 10.0f);
+    __mcl_cmd_MoveContinuousAbsolute_v2(&replacement);
+    IEC_UDINT repl_id = IEC_VAL(replacement.COMMANDID);
+    assert(repl_id != 0u && repl_id != move_id && IEC_VAL(replacement.BUSY));
+
+    /* Poll V1 Stop: must exit COMMANDABORTED, not hang BUSY forever. */
+    __mcl_cmd_Stop(&v1stop);
+    assert(!IEC_VAL(v1stop.BUSY));
+    assert(IEC_VAL(v1stop.COMMANDABORTED));
+    assert(!IEC_VAL(v1stop.DONE) && !IEC_VAL(v1stop.ERROR));
+
+    assert(IEC_VAL(replacement.BUSY) && !IEC_VAL(replacement.COMMANDABORTED));
+    (void)move_id;
+}
+
+/* Defect 3: Two concurrent V1 MCA FBs tracking the same completed command must
+ * not both report Done. The first poll must consume the receipt; the second must
+ * see COMMANDABORTED (or at minimum not report Done with both flags set). */
+static void test_v1_mca_completion_consumed_once(void) {
+    int axis = create_axis(false, false);
+    set_position(axis, 0.0f);
+
+    TEST_MCA_V1 fb_a = {0};
+    IEC_VAL(fb_a.EN) = true;
+    IEC_VAL(fb_a.EXECUTE) = true;
+    IEC_VAL(fb_a.AXISID) = axis;
+    IEC_VAL(fb_a.POSITION) = 1.0f;
+    IEC_VAL(fb_a.VELOCITY) = 10.0f;
+    IEC_VAL(fb_a.ENDVELOCITY) = 0.0f;
+    IEC_VAL(fb_a.ACCELERATION) = 100.0f;
+    IEC_VAL(fb_a.DECELERATION) = 100.0f;
+    IEC_VAL(fb_a.DIRECTION) = HYD_DIRECTION_POSITIVE;
+    IEC_VAL(fb_a.ENDVELOCITYDIRECTION) = HYD_DIRECTION_POSITIVE;
+    __mcl_cmd_MoveContinuousAbsolute(&fb_a);
+    assert(IEC_VAL(fb_a.BUSY) && IEC_VAL(fb_a._EXEC_ID) != 0);
+
+    /* fb_b mirrors fb_a — same AXISID, same _EXEC_ID. */
+    TEST_MCA_V1 fb_b = fb_a;
+
+    /* Drive axis to completion. */
+    __HydMotion_framework_Publish();
+    set_position(axis, 1.0f);
+    __HydMotion_framework_Publish();
+    assert(IEC_VAL(read_status(axis).STATE) == HYD_STATUS_FINISHED);
+
+    /* First poll (fb_a): must report Done. */
+    __mcl_cmd_MoveContinuousAbsolute(&fb_a);
+    assert(!IEC_VAL(fb_a.BUSY));
+    assert(IEC_VAL(fb_a.POSITIONREACHED) && IEC_VAL(fb_a.INENDVELOCITY));
+    assert(!IEC_VAL(fb_a.COMMANDABORTED) && !IEC_VAL(fb_a.ERROR));
+
+    /* Second poll (fb_b) in the same scan: must NOT also report both flags. */
+    __mcl_cmd_MoveContinuousAbsolute(&fb_b);
+    assert(!IEC_VAL(fb_b.BUSY));
+    assert(IEC_VAL(fb_b.COMMANDABORTED) ||
+           (!IEC_VAL(fb_b.POSITIONREACHED) && !IEC_VAL(fb_b.INENDVELOCITY)));
 }
 
 int main(void) {
@@ -390,6 +518,8 @@ int main(void) {
     test_read_status_clears_an_unavailable_owner();
     test_reset_does_not_reissue_a_previous_id();
     test_recipe_does_not_advertise_a_direct_owner();
+    test_v1_stop_preempted_during_decel_reports_aborted();
+    test_v1_mca_completion_consumed_once();
     puts("Command ownership passed");
     return 0;
 }
