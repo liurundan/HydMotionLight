@@ -547,7 +547,7 @@ FUNCTION_BLOCK FB_HydAxis
           END_IF;
 
       300: // 急停
-          IF fbEStop.DONE OR fbEStop.ERROR THEN
+          IF fbEStop.DONE OR fbEStop.ERROR OR fbEStop.CommandAborted THEN
               bAlarm := TRUE; dwAlarmID := 16#0000FFFF; iStep := 900;
               bCmdExecute := FALSE;
           END_IF;
