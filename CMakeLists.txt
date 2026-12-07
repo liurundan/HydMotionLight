@@ -386,6 +386,16 @@ if(MATIEC_IEC2C)
         add_test(NAME test_hydaxis_segment_stopped_scans
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/iec/run_hydaxis_segment_stopped.py
                          --iec2c "${MATIEC_IEC2C}" --matiec-lib "${MATIEC_LIB}" --cc "${MATIEC_CC}")
+        # unixgcc uses the host compiler but sets CMAKE_SYSTEM_NAME explicitly.
+        if(NOT CMAKE_CROSSCOMPILING OR
+           (CMAKE_TOOLCHAIN_FILE STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/cmake/unixgcc_toolchain.cmake" AND
+            CMAKE_SYSTEM_NAME STREQUAL CMAKE_HOST_SYSTEM_NAME AND
+            CMAKE_SYSTEM_PROCESSOR STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR))
+            add_test(NAME test_hydaxis_real_core
+                     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/iec/real_core/run_hydaxis_real_core.py
+                             --iec2c "${MATIEC_IEC2C}" --matiec-lib "${MATIEC_LIB}" --cc "${MATIEC_CC}"
+                             --core-library "$<TARGET_FILE:HydroMotionLib>")
+        endif()
     endif()
 endif()
 
