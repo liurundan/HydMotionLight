@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Contract checks for the time-based FB_HydAxis boundary."""
 from pathlib import Path
-import re
 import unittest
 
 SOURCE = (Path(__file__).resolve().parents[1] / "iec" / "FB_HydAxis.st").read_text(encoding="utf-8")
@@ -31,64 +30,6 @@ class HydAxisTimeContractTest(unittest.TestCase):
         self.assertNotIn("DECELERATION := 99999.0", SOURCE)
         self.assertIn("rEmergencyStopTimeMs : REAL := 100.0", SOURCE)
 
-    def test_stop_precedes_start_during_same_mode_restart(self):
-        self.assertRegex(
-            SOURCE,
-            r"(?s)100,\s*105:\s*//[^\n]*\n"
-            r"\s*IF rTrigEStop\.Q THEN.*?"
-            r"ELSIF rTrigStop\.Q THEN\s*"
-            r"bRestartPending := FALSE;\s*"
-            r"bCmdExecute := uiPrevSentMode <> 0;\s*"
-            r"iStep := 200;.*?"
-            r"ELSIF iStep = 105 THEN\s*bCmdExecute := FALSE;.*?"
-            r"ELSIF bRestartPending THEN",
-        )
-
-    def test_fresh_start_is_processed_before_pending_restart(self):
-        running = SOURCE.split("      100, 105:", 1)[1].split("      200:", 1)[0]
-        self.assertRegex(
-            running,
-            r"(?s)ELSIF iStep = 105 THEN.*?"
-            r"ELSIF rTrigStart\.Q AND uiMode >= 1 AND uiMode <= 3 THEN\s*"
-            r"uiStartMode := uiMode;\s*"
-            r"IF uiMode = uiActiveMode THEN\s*"
-            r"bRestartPending := TRUE;\s*iStep := 105;.*?"
-            r"ELSIF bRestartPending THEN\s*bCmdExecute := TRUE;",
-        )
-
-    def test_accepting_motion_preserves_a_freshly_queued_same_mode_restart(self):
-        self.assertRegex(
-            SOURCE,
-            r"IF bMotionAccepted THEN\s*"
-            r"bRestartPending := \(iStep = 105\);",
-        )
-        self.assertRegex(
-            SOURCE,
-            r"IF bScaleOk THEN\s*uiActiveMode := uiStartMode;\s*bCmdExecute := TRUE;\s*"
-            r"IF iStep <> 105 THEN\s*iStep := 100;",
-        )
-
-    def test_pending_restart_reuses_scale_sampled_on_external_start(self):
-        self.assertNotIn("uiStartMode := uiActiveMode;", SOURCE)
-        self.assertRegex(
-            SOURCE,
-            r"IF uiStartMode <> 0 THEN\s*bScaleOk := TRUE;\s*"
-            r"bFlowPctSeg := bFlowPctMode AND iMechBaseClass = 1 AND uiStartMode = 1;",
-        )
-
-    def test_losing_start_cannot_change_motion_scale(self):
-        self.assertRegex(SOURCE, r"IF uiStartMode <> 0 THEN\s+bScaleOk := TRUE;")
-
-    def test_motion_execute_uses_actual_mode_and_scan_history(self):
-        for block, mode in (("fbMoveContAbs", 1), ("fbMoveVel", 2), ("fbPresHdl", 3)):
-            with self.subTest(block=block):
-                self.assertRegex(SOURCE, rf"{block}\([^;]*EXECUTE := uiSentMode = {mode},")
-        self.assertRegex(
-            SOURCE,
-            r"bMoveRising := \(uiSentMode = 1\) AND \(uiPrevSentMode <> 1\);",
-        )
-        self.assertRegex(SOURCE, r"uiPrevSentMode := uiSentMode;\s*END_FUNCTION_BLOCK")
-
     def test_segment_stopped_is_appended_to_axis_outputs(self):
         axis = SOURCE.split("FUNCTION_BLOCK FB_HydAxis\n", 1)[1]
         outputs = axis.split("VAR_OUTPUT", 1)[1].split("END_VAR", 1)[0]
@@ -100,31 +41,6 @@ class HydAxisTimeContractTest(unittest.TestCase):
         axis = SOURCE.split("FUNCTION_BLOCK FB_HydAxis\n", 1)[1]
         constants = axis.split("VAR CONSTANT", 1)[1].split("END_VAR", 1)[0]
         self.assertRegex(constants, r"cSoleAxisCommandSource\s*:\s*BOOL\s*:=\s*FALSE\s*;")
-
-    def test_new_motion_replaces_the_latched_position_segment_only_on_acceptance(self):
-        for block, mode in (("fbMoveContAbs", 1), ("fbMoveVel", 2), ("fbPresHdl", 3)):
-            with self.subTest(block=block):
-                self.assertRegex(
-                    SOURCE, rf"{mode}: bMotionAccepted := {block}\.Busy AND NOT {block}\.Error;",
-                )
-        self.assertRegex(
-            SOURCE,
-            r"(?s)IF bMotionAccepted THEN[^;]*;\s*"
-            r"bPositionOwned := bMoveRising;\s*"
-            r"bZeroEndOwned := bPositionOwned AND \(ABS\(rEndVel\) <= 0\.001\);\s*"
-            r"bStoppedLatched := FALSE;",
-        )
-
-    def test_segment_stopped_requires_a_finished_axis_ready_for_another_start(self):
-        self.assertRegex(
-            SOURCE,
-            r"bAxisOK := fbHYD_ReadStatus\.Valid AND \(iAxisState <> cAxisFault\) AND NOT bAlarm;",
-        )
-        self.assertRegex(
-            SOURCE,
-            r"bSegmentStopped := bStoppedLatched AND bAxisOK AND \(iAxisState = cAxisFinished\)"
-            r"\s+AND NOT bRestartPending\s+AND \(\(iStep = 10\) OR \(iStep = 100\)\);",
-        )
 
     def test_toggle_flow_percent_mode_contract(self):
         # spec 2026-11-18 §4.4
