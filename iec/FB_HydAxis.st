@@ -105,7 +105,8 @@ FUNCTION_BLOCK FB_HydAxis
   VAR CONSTANT
     cAxisFinished : UINT := 6;   // HYD_STATUS_FINISHED
     cAxisFault : UINT := 7;      // HYD_STATUS_FAULT
-    cSoleAxisCommandSource : BOOL := FALSE;   // 仅限已确认单一命令入口的部署
+    cContinuousAbsolute : INT := 2;
+    cStopCommand : INT := 5;
   END_VAR
   VAR
     iStep : INT;
@@ -144,9 +145,13 @@ FUNCTION_BLOCK FB_HydAxis
     bStopStarting : BOOL;
     bStopReturning : BOOL;
     bStopForPosition : BOOL;
-    bStopSawBusy : BOOL;
+    udiPositionCommandID : UDINT;
+    udiPositionStopID : UDINT;
+    udiStopExpectedID : UDINT;
+    bPositionTicketCurrent : BOOL;
+    bStopTicketCurrent : BOOL;
+    bSegmentTicketCurrent : BOOL;
     bStopRefreshTried : BOOL;
-    bMoveBusyBeforeLow : BOOL;
     iDir : SINT;
     iMechBaseClass : SINT := 0;
     rPos : REAL;
@@ -513,16 +518,23 @@ FUNCTION_BLOCK FB_HydAxis
           ELSIF bAlarm OR (fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault)) THEN
               bAlarm := TRUE; iStep := 900;
               bCmdExecute := FALSE;
+          ELSIF fbStop.CommandAborted THEN
+              bStoppedLatched := FALSE;
+              bStopForPosition := FALSE;
+              bStopReturning := TRUE;
+              bCmdExecute := FALSE;
+              iStep := 10;
           ELSIF fbStop.Done AND fbHYD_ReadStatus.Valid THEN
-              IF bStopForPosition AND bZeroEndOwned AND NOT bStopSawBusy
+              IF bStopForPosition AND bZeroEndOwned AND (fbStop.CommandID = 0) AND bPositionTicketCurrent
                   AND NOT bStoppedLatched AND (iAxisState = cAxisFinished)
                   AND (uiPrevSentMode = 1) AND NOT bStopRefreshTried THEN
                   // Stop 首拍已 Done，允许仍为高的原 Move 再读一次自己的完成记录。
                   bStopRefreshTried := TRUE;
               ELSE
                   IF bStopForPosition AND (iAxisState = cAxisFinished) AND
-                      (bStopSawBusy OR (cSoleAxisCommandSource AND bZeroEndOwned
-                       AND (uiPrevSentMode = 0) AND bMoveBusyBeforeLow)) THEN
+                      ((bStopTicketCurrent AND (fbStop.CommandID = udiPositionStopID))
+                       OR ((fbStop.CommandID = 0) AND bZeroEndOwned AND bPositionTicketCurrent
+                           AND (uiPrevSentMode = 0))) THEN
                       bStoppedLatched := TRUE;
                   END_IF;
                   bPositionOwned := FALSE;
@@ -633,11 +645,6 @@ FUNCTION_BLOCK FB_HydAxis
   END_IF;
   bMoveRising := (uiSentMode = 1) AND (uiPrevSentMode <> 1);
 
-  IF (uiPrevSentMode = 1) AND (uiSentMode = 0) THEN
-      // 低拍清除定位块的执行编号，保存低拍前是否仍在执行原段。
-      bMoveBusyBeforeLow := fbMoveContAbs.Busy AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
-  END_IF;
-
   fbMoveContAbs(
       AXISID := siAxisId,
       EXECUTE := uiSentMode = 1,
@@ -672,7 +679,7 @@ FUNCTION_BLOCK FB_HydAxis
   bMotionAccepted := FALSE;
   IF uiSentMode <> uiPrevSentMode THEN
       CASE uiSentMode OF
-          1: bMotionAccepted := fbMoveContAbs.Busy AND NOT fbMoveContAbs.Error;
+          1: bMotionAccepted := fbMoveContAbs.Busy AND NOT fbMoveContAbs.Error AND (fbMoveContAbs.CommandID <> 0);
           2: bMotionAccepted := fbMoveVel.Busy AND NOT fbMoveVel.Error;
           3: bMotionAccepted := fbPresHdl.Busy AND NOT fbPresHdl.Error;
       END_CASE;
@@ -680,6 +687,12 @@ FUNCTION_BLOCK FB_HydAxis
   // 本拍若因新的 Start 进入 105，保留下一次同模式换段。
   IF bMotionAccepted THEN
       bRestartPending := (iStep = 105);
+      IF bMoveRising THEN
+          udiPositionCommandID := fbMoveContAbs.CommandID;
+      ELSE
+          udiPositionCommandID := 0;
+      END_IF;
+      udiPositionStopID := 0;
       bPositionOwned := bMoveRising;
       bZeroEndOwned := bPositionOwned AND (ABS(rEndVel) <= 0.001);
       bStoppedLatched := FALSE;
@@ -690,23 +703,31 @@ FUNCTION_BLOCK FB_HydAxis
           // Move 先于本次 Stop 轮询，已丢失的归属不能转给 Stop。
           bStopForPosition := bPositionOwned AND NOT bStoppedLatched
               AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+          // 抢占可撤销本段完成资格，仍保留最后一次位置段编号，防止迟到的 Stop 停掉其它命令。
+          udiStopExpectedID := udiPositionCommandID;
+          IF udiPositionStopID <> 0 THEN
+              udiStopExpectedID := udiPositionStopID;
+          END_IF;
           bStopRefreshTried := FALSE;
       END_IF;
-      fbStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := UINT_TO_REAL(uiDec));
-      IF bStopStarting THEN
-          bStopSawBusy := fbStop.Busy;
+      fbStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := UINT_TO_REAL(uiDec),
+             EXPECTEDCOMMANDID := udiStopExpectedID);
+      IF bStopStarting AND bStopForPosition AND fbStop.Busy THEN
+          udiPositionStopID := fbStop.CommandID;
       END_IF;
   ELSE
       fbStop(AXISID := siAxisId, EXECUTE := FALSE, DECELERATION := UINT_TO_REAL(uiDec));
   END_IF;
 
   IF iStep = 300 THEN
-      fbEStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := rEmergencyStopTimeMs);
+      fbEStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := rEmergencyStopTimeMs, EXPECTEDCOMMANDID := 0);
   ELSE
       fbEStop(AXISID := siAxisId, EXECUTE := FALSE, DECELERATION := rEmergencyStopTimeMs);
   END_IF;
 
   IF iStep = 400 THEN
+      udiPositionCommandID := 0;
+      udiPositionStopID := 0;
       fbReset(AXISID := siAxisId, EXECUTE := TRUE);
   ELSE
       fbReset(AXISID := siAxisId, EXECUTE := FALSE);
@@ -735,14 +756,21 @@ FUNCTION_BLOCK FB_HydAxis
 
   //--- 4. 状态输出汇总 ---
   bAxisOK := fbHYD_ReadStatus.Valid AND (iAxisState <> cAxisFault) AND NOT bAlarm;
-  bMoveCompleteReceipt := (uiSentMode = 1) AND fbMoveContAbs.PositionReached AND fbMoveContAbs.InEndVelocity
-      AND NOT fbMoveContAbs.Busy AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+  bPositionTicketCurrent := fbHYD_ReadStatus.Valid AND (udiPositionCommandID <> 0)
+      AND (fbHYD_ReadStatus.COMMANDKIND = cContinuousAbsolute) AND (fbHYD_ReadStatus.COMMANDID = udiPositionCommandID);
+  bStopTicketCurrent := fbHYD_ReadStatus.Valid AND (udiPositionStopID <> 0)
+      AND (fbHYD_ReadStatus.COMMANDKIND = cStopCommand) AND (fbHYD_ReadStatus.COMMANDID = udiPositionStopID);
+  bSegmentTicketCurrent := ((udiPositionStopID = 0) AND bPositionTicketCurrent) OR bStopTicketCurrent;
+  bMoveCompleteReceipt := (uiSentMode = 1) AND (fbMoveContAbs.CommandID = udiPositionCommandID)
+      AND fbMoveContAbs.PositionReached AND fbMoveContAbs.InEndVelocity AND NOT fbMoveContAbs.Busy
+      AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
   // 有效状态与已完成回执矛盾时，轴已有其它命令，之后的 FINISHED 不能恢复本段。
   IF bAlarm OR (fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault))
       OR (iStep <> 10 AND iStep <> 100 AND iStep <> 105 AND iStep <> 200)
       OR fbMoveContAbs.Error OR fbMoveVel.Error OR fbPresHdl.Error OR fbStop.Error
-      OR (((iStep <> 200) OR bStopStarting OR NOT bStopSawBusy) AND fbMoveContAbs.CommandAborted)
-      OR (bStoppedLatched AND bStopStarting AND bStopSawBusy)
+      OR fbStop.CommandAborted
+      OR (((iStep <> 200) OR bStopStarting OR (udiPositionStopID = 0)) AND fbMoveContAbs.CommandAborted)
+      OR ((bPositionOwned OR bStoppedLatched) AND fbHYD_ReadStatus.Valid AND NOT bSegmentTicketCurrent)
       OR ((bStoppedLatched OR bMoveCompleteReceipt) AND bAxisOK AND (iAxisState <> cAxisFinished)) THEN
       bStopForPosition := FALSE;
       bPositionOwned := FALSE;
@@ -752,12 +780,12 @@ FUNCTION_BLOCK FB_HydAxis
 
   // 到位和终速到达可先置位，定位块释放 Busy 后才确认本次自然完成。
   bNaturalComplete := bAxisOK AND (iAxisState = cAxisFinished) AND bPositionOwned AND bZeroEndOwned
-      AND NOT bStoppedLatched AND bMoveCompleteReceipt
-      AND ((iStep <> 200) OR (bStopForPosition AND NOT bStopSawBusy));
+      AND bPositionTicketCurrent AND NOT bStoppedLatched AND bMoveCompleteReceipt
+      AND ((iStep <> 200) OR (bStopForPosition AND (udiPositionStopID = 0)));
   IF bNaturalComplete THEN
       bStoppedLatched := TRUE;
   END_IF;
-  bSegmentStopped := bStoppedLatched AND bAxisOK AND (iAxisState = cAxisFinished)
+  bSegmentStopped := bStoppedLatched AND bAxisOK AND bSegmentTicketCurrent AND (iAxisState = cAxisFinished)
       AND NOT bRestartPending AND ((iStep = 10) OR (iStep = 100));
 
   IF iStep = 10 THEN

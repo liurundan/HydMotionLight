@@ -37,10 +37,13 @@ class HydAxisTimeContractTest(unittest.TestCase):
             outputs, r"dwAlarmID\s*:\s*DWORD\s*;\s*bSegmentStopped\s*:\s*BOOL\s*:=\s*FALSE\s*;\s*$",
         )
 
-    def test_single_command_source_fallback_is_disabled_in_the_generic_axis(self):
-        axis = SOURCE.split("FUNCTION_BLOCK FB_HydAxis\n", 1)[1]
-        constants = axis.split("VAR CONSTANT", 1)[1].split("END_VAR", 1)[0]
-        self.assertRegex(constants, r"cSoleAxisCommandSource\s*:\s*BOOL\s*:=\s*FALSE\s*;")
+    def test_position_stop_uses_accepted_command_ids(self):
+        self.assertIn("udiPositionCommandID := fbMoveContAbs.CommandID", SOURCE)
+        self.assertIn("udiPositionStopID := fbStop.CommandID", SOURCE)
+        self.assertIn("EXPECTEDCOMMANDID := udiStopExpectedID", SOURCE)
+        self.assertIn("fbHYD_ReadStatus.COMMANDID = udiPositionCommandID", SOURCE)
+        self.assertIn("fbHYD_ReadStatus.COMMANDID = udiPositionStopID", SOURCE)
+        self.assertNotIn("cSoleAxisCommandSource", SOURCE)
 
     def test_toggle_flow_percent_mode_contract(self):
         # spec 2026-11-18 §4.4
