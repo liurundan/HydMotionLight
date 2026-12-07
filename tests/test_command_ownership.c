@@ -267,6 +267,37 @@ static void test_immediate_stop_keeps_the_completed_move_owner(bool replace_befo
     assert(!IEC_VAL(move.BUSY) && !IEC_VAL(move.COMMANDABORTED) && !IEC_VAL(move.ERROR));
 }
 
+static void test_word_completion_consume_preserves_the_wide_move_completion(void) {
+    int axis = create_axis(false, false);
+    HYD_MotionControlFB* core = __MK_GetPublic_MotionControlFB(axis);
+    assert(core);
+    core->_executionId = (uint32_t)UINT16_MAX + 1u;
+    set_position(axis, 0.0f);
+
+    HYD_MOVECONTINUOUSABSOLUTE move = new_move(axis, 1.0f, 0.0f);
+    __mcl_cmd_MoveContinuousAbsolute(&move);
+    IEC_UDINT id = IEC_VAL(move.COMMANDID);
+    uint16_t word = (uint16_t)id;
+    HYD_DirectCommandKind kind = HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE;
+    assert(id > UINT16_MAX && word != 0u && IEC_VAL(move.BUSY));
+    __HydMotion_framework_Publish();
+    set_position(axis, 1.0f);
+    __HydMotion_framework_Publish();
+    assert(IEC_VAL(read_status(axis).STATE) == HYD_STATUS_FINISHED);
+
+    /* A legacy caller with the same low word can consume its view only once. */
+    assert(HYD_MotionControlFB_WasDirectTicketCompleted(core, word, kind));
+    assert(HYD_MotionControlFB_WasDirectTicketCompleted(core, word, kind));
+    assert(HYD_MotionControlFB_ConsumeDirectTicketCompleted(core, word, kind));
+    assert(!HYD_MotionControlFB_WasDirectTicketCompleted(core, word, kind));
+    assert(!HYD_MotionControlFB_ConsumeDirectTicketCompleted(core, word, kind));
+
+    __mcl_cmd_MoveContinuousAbsolute(&move);
+    assert(IEC_VAL(move.COMMANDID) == id && !IEC_VAL(move.BUSY));
+    assert(IEC_VAL(move.POSITIONREACHED) && IEC_VAL(move.INENDVELOCITY));
+    assert(!IEC_VAL(move.COMMANDABORTED) && !IEC_VAL(move.ERROR));
+}
+
 static void test_read_status_clears_an_unavailable_owner(void) {
     int axis = create_axis(true, false);
     HYD_MOVECONTINUOUSABSOLUTE move = start_sustain(axis);
@@ -355,6 +386,7 @@ int main(void) {
     test_stop_reports_only_its_own_completion(false);
     test_immediate_stop_keeps_the_completed_move_owner(false);
     test_immediate_stop_keeps_the_completed_move_owner(true);
+    test_word_completion_consume_preserves_the_wide_move_completion();
     test_read_status_clears_an_unavailable_owner();
     test_reset_does_not_reissue_a_previous_id();
     test_recipe_does_not_advertise_a_direct_owner();
