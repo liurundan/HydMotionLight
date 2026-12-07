@@ -100,6 +100,11 @@ FUNCTION_BLOCK FB_HydAxis
     bAlarm : BOOL;
     bStandStillOrAllowUpdate : BOOL;
     dwAlarmID : DWORD;
+    bSegmentStopped : BOOL := FALSE;
+  END_VAR
+  VAR CONSTANT
+    cAxisFinished : UINT := 6;   // HYD_STATUS_FINISHED
+    cAxisFault : UINT := 7;      // HYD_STATUS_FAULT
   END_VAR
   VAR
     iStep : INT;
@@ -129,6 +134,11 @@ FUNCTION_BLOCK FB_HydAxis
     bRestartPending : BOOL;
     bMoveRising : BOOL;
     bMotionAccepted : BOOL;
+    bPositionOwned : BOOL;
+    bZeroEndOwned : BOOL;
+    bStoppedLatched : BOOL;
+    bAxisOK : BOOL;
+    bNaturalComplete : BOOL;
     iDir : SINT;
     iMechBaseClass : SINT := 0;
     rPos : REAL;
@@ -631,6 +641,9 @@ FUNCTION_BLOCK FB_HydAxis
   END_IF;
   IF bMotionAccepted THEN
       bRestartPending := FALSE;
+      bPositionOwned := bMoveRising;
+      bZeroEndOwned := bPositionOwned AND (ABS(rEndVel) <= 0.001);
+      bStoppedLatched := FALSE;
   END_IF;
 
   IF iStep = 200 THEN
@@ -668,6 +681,28 @@ FUNCTION_BLOCK FB_HydAxis
   stHydAxisRef.iStep := iStep;
 
   //--- 4. 状态输出汇总 ---
+  bAxisOK := fbHYD_ReadStatus.Valid AND (iAxisState <> cAxisFault) AND NOT bAlarm;
+  // 清除故障、复位或其它命令接管前留下的位置段结果。
+  IF bAlarm OR (fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault))
+      OR (iStep <> 10 AND iStep <> 100 AND iStep <> 105 AND iStep <> 200)
+      OR fbMoveContAbs.Error OR fbMoveVel.Error OR fbPresHdl.Error OR fbStop.Error
+      OR ((iStep <> 200) AND fbMoveContAbs.CommandAborted)
+      OR (bStoppedLatched AND bAxisOK AND (iAxisState <> cAxisFinished)) THEN
+      bPositionOwned := FALSE;
+      bZeroEndOwned := FALSE;
+      bStoppedLatched := FALSE;
+  END_IF;
+
+  // 到位和终速到达可先置位，定位块释放 Busy 后才确认本次自然完成。
+  bNaturalComplete := bAxisOK AND bPositionOwned AND bZeroEndOwned AND NOT bStoppedLatched
+      AND (uiSentMode = 1) AND fbMoveContAbs.PositionReached AND fbMoveContAbs.InEndVelocity
+      AND NOT fbMoveContAbs.Busy AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+  IF bNaturalComplete THEN
+      bStoppedLatched := TRUE;
+  END_IF;
+  bSegmentStopped := bStoppedLatched AND bAxisOK AND (iAxisState = cAxisFinished)
+      AND NOT bRestartPending AND ((iStep = 10) OR (iStep = 100));
+
   IF iStep = 10 THEN
       bBusy := FALSE;
       bDone := FALSE;

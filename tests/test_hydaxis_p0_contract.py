@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Contract checks for the time-based FB_HydAxis boundary."""
 from pathlib import Path
+import re
 import unittest
 
 SOURCE = (Path(__file__).resolve().parents[1] / "iec" / "FB_HydAxis.st").read_text(encoding="utf-8")
@@ -55,6 +56,60 @@ class HydAxisTimeContractTest(unittest.TestCase):
             r"bMoveRising := \(uiSentMode = 1\) AND \(uiPrevSentMode <> 1\);",
         )
         self.assertRegex(SOURCE, r"uiPrevSentMode := uiSentMode;\s*END_FUNCTION_BLOCK")
+
+    def test_segment_stopped_is_appended_to_axis_outputs(self):
+        axis = SOURCE.split("FUNCTION_BLOCK FB_HydAxis\n", 1)[1]
+        outputs = axis.split("VAR_OUTPUT", 1)[1].split("END_VAR", 1)[0]
+        self.assertRegex(
+            outputs, r"dwAlarmID\s*:\s*DWORD\s*;\s*bSegmentStopped\s*:\s*BOOL\s*:=\s*FALSE\s*;\s*$",
+        )
+
+    def test_new_motion_replaces_the_latched_position_segment_only_on_acceptance(self):
+        for block, mode in (("fbMoveContAbs", 1), ("fbMoveVel", 2), ("fbPresHdl", 3)):
+            with self.subTest(block=block):
+                self.assertRegex(
+                    SOURCE, rf"{mode}: bMotionAccepted := {block}\.Busy AND NOT {block}\.Error;",
+                )
+        self.assertRegex(
+            SOURCE,
+            r"(?s)IF bMotionAccepted THEN[^;]*;\s*"
+            r"bPositionOwned := bMoveRising;\s*"
+            r"bZeroEndOwned := bPositionOwned AND \(ABS\(rEndVel\) <= 0\.001\);\s*"
+            r"bStoppedLatched := FALSE;",
+        )
+
+    def test_natural_completion_requires_the_accepted_move_and_both_inner_results(self):
+        result = re.search(r"bNaturalComplete := ([^;]+);", SOURCE)
+        self.assertIsNotNone(result)
+        checks = re.split(r"\s+AND\s+", result.group(1))
+        for check in (
+            "bAxisOK", "bPositionOwned", "bZeroEndOwned", "NOT bStoppedLatched", "(uiSentMode = 1)",
+            "fbMoveContAbs.PositionReached", "fbMoveContAbs.InEndVelocity",
+            "NOT fbMoveContAbs.Busy", "NOT fbMoveContAbs.CommandAborted", "NOT fbMoveContAbs.Error",
+        ):
+            with self.subTest(check=check):
+                self.assertIn(check, checks)
+        self.assertLess(SOURCE.index("fbMoveContAbs(\n"), result.start())
+        self.assertLess(SOURCE.index("fbHYD_ReadStatus("), result.start())
+
+    def test_observed_takeover_clears_the_previous_position_result(self):
+        self.assertRegex(
+            SOURCE,
+            r"(?s)OR \(\(iStep <> 200\) AND fbMoveContAbs\.CommandAborted\)"
+            r"\s+OR \(bStoppedLatched AND bAxisOK AND \(iAxisState <> cAxisFinished\)\) THEN"
+            r"\s+bPositionOwned := FALSE;\s+bZeroEndOwned := FALSE;\s+bStoppedLatched := FALSE;",
+        )
+
+    def test_segment_stopped_requires_a_finished_axis_ready_for_another_start(self):
+        self.assertRegex(
+            SOURCE,
+            r"bAxisOK := fbHYD_ReadStatus\.Valid AND \(iAxisState <> cAxisFault\) AND NOT bAlarm;",
+        )
+        self.assertRegex(
+            SOURCE,
+            r"bSegmentStopped := bStoppedLatched AND bAxisOK AND \(iAxisState = cAxisFinished\)"
+            r"\s+AND NOT bRestartPending\s+AND \(\(iStep = 10\) OR \(iStep = 100\)\);",
+        )
 
     def test_toggle_flow_percent_mode_contract(self):
         # spec 2026-11-18 §4.4
