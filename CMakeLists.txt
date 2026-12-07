@@ -369,6 +369,22 @@ add_test(NAME test_hydaxis_p0_contract
          COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
                  python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hydaxis_p0_contract.py)
 
+# The offline PLC test compiles for and runs on the host.
+find_program(MATIEC_IEC2C NAMES iec2c NO_CMAKE_FIND_ROOT_PATH)
+if(MATIEC_IEC2C)
+    get_filename_component(_matiec_bin "${MATIEC_IEC2C}" DIRECTORY)
+    find_path(MATIEC_LIB NAMES ieclib.txt
+              HINTS ENV MATIEC_LIB "${_matiec_bin}/lib" "${_matiec_bin}/../lib"
+                    "${_matiec_bin}/../share/matiec" "${_matiec_bin}/../share/matiec/lib"
+              NO_CMAKE_FIND_ROOT_PATH)
+    find_program(MATIEC_CC NAMES cc gcc clang NO_CMAKE_FIND_ROOT_PATH)
+    if(MATIEC_CC AND MATIEC_LIB AND EXISTS "${MATIEC_LIB}/C/iec_std_lib.h")
+        add_test(NAME test_hydaxis_segment_stopped_scans
+                 COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/iec/run_hydaxis_segment_stopped.py
+                         --iec2c "${MATIEC_IEC2C}" --matiec-lib "${MATIEC_LIB}" --cc "${MATIEC_CC}")
+    endif()
+endif()
+
 add_test(NAME test_negative_flow COMMAND test_negative_flow)
 add_test(NAME test_toggle_kinematics COMMAND test_toggle_kinematics)
 add_test(NAME test_toggle_mechanism_pool COMMAND test_toggle_mechanism_pool)
