@@ -1844,6 +1844,10 @@ static void executeStop(HYD_STOP *data__, HYD_BOOL trackOwner)
          fb->_executionId != __GET_VAR(data__->COMMANDID))) {
         __SET_VAR(data__->, COMMANDABORTED, , true);
         __SET_VAR(data__->, DONE, , false);
+    } else if (!trackOwner && fb->_directOwnerKind != HYD_DIRECT_CMD_STOP) {
+        /* V1 path: a new command preempted this Stop while it was decelerating. */
+        __SET_VAR(data__->, COMMANDABORTED, , true);
+        __SET_VAR(data__->, DONE, , false);
     } else if (HYD_MotionControlFB_IsError(fb)) {
         __SET_VAR(data__->, ERROR, , true);
         __SET_VAR(data__->, ERRORID, , (IEC_WORD)fb->ERROR_ID);
@@ -2445,8 +2449,8 @@ static void executeContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__, HYD_BO
         HYD_BOOL completed = trackOwner
             ? fb->_directCompletedTicket.ticket == commandId &&
               fb->_directCompletedTicket.kind == HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE
-            : HYD_MotionControlFB_WasDirectTicketCompleted(fb, myExecId,
-                                                           HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
+            : directExecutionWasCompleted(fb, myExecId,
+                                          HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
         if (completed) {
             __SET_VAR(data__->, BUSY, , false);
             __SET_VAR(data__->, POSITIONREACHED, , fb->_directCompletedTicket.positionReached);
@@ -2455,6 +2459,9 @@ static void executeContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__, HYD_BO
             __SET_VAR(data__->, _EXEC_ID, , (IEC_WORD)0);
         } else if ((trackOwner && fb->_executionId != commandId) ||
                    (!trackOwner && directExecutionWasPreempted(fb, myExecId, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE)) ||
+                   (!trackOwner && fb->_directCompletedTicket.consumed &&
+                    (uint16_t)fb->_directCompletedTicket.ticket == myExecId &&
+                    fb->_directCompletedTicket.kind == HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE) ||
                    directExecutionLostOwnership(fb, myExecId, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE)) {
             __SET_VAR(data__->, COMMANDABORTED, , true);
             __SET_VAR(data__->, BUSY, , false);
