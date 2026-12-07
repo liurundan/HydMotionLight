@@ -447,6 +447,26 @@ static HYD_TIME HYD_GetRunningDeltaTime(const HYD_MotionControlFB* fb) {
         : 0.0f;
 }
 
+/* Filtered position rate for the motion flow feed (parameter 45), updated on
+ * every running scan; HYD_PrimeSegmentControllers re-anchors the position. */
+static void HYD_UpdateMotionRate(HYD_MotionControlFB* fb, HYD_TIME deltaTime) {
+    HYD_REAL position = fb->AXIS_REF.position;
+
+    if (deltaTime > 0.0f) {
+        HYD_REAL raw = (position - fb->_motionPrevPosition) / deltaTime;
+        fb->_motionRate += (deltaTime / (HYD_THRESH_PRESSURE_MOTION_RATE_TAU_S + deltaTime)) *
+                           (raw - fb->_motionRate);
+    }
+    fb->_motionPrevPosition = position;
+}
+
+/* Filtered position rate along the drive direction (_lastActiveDirection). */
+static HYD_REAL HYD_GetDrivenVelocity(const HYD_MotionControlFB* fb) {
+    if (fb->_lastActiveDirection == HYD_DIRECTION_POSITIVE) return fb->_motionRate;
+    if (fb->_lastActiveDirection == HYD_DIRECTION_NEGATIVE) return -fb->_motionRate;
+    return 0.0f;
+}
+
 static HYD_TIME HYD_GetControlTimestamp(const HYD_MotionControlFB* fb) {
     if (HYD_UseSimulationFixedStep(fb)) {
         return HYD_GetSegmentElapsedTime(fb);
@@ -1808,6 +1828,10 @@ static HYD_BOOL HYD_PrimeSegmentControllers(HYD_MotionControlFB* fb,
     }
     fb->_lastFeedbackTimestamp = controllerTime;
     fb->_simLastFeedbackTick = fb->_simTick;
+    fb->_motionPrevPosition = fb->AXIS_REF.position;
+    if (!allowFlowCarryover) {
+        fb->_motionRate = 0.0f;
+    }
     HYD_RampController_Init(&fb->_rampController, fb->AXIS_REF.pressure, controllerTime);
     /* Sprint 2/3: Carry over velocity/flow state for bumpless transitions only
      * when the caller explicitly allows continuity seeding.
@@ -2172,6 +2196,7 @@ static void HYD_EnterHoldNow(HYD_MotionControlFB* fb,
 
     fb->_holdStateTime = timestamp;
     fb->_simHoldStartTick = fb->_simTick;
+    fb->_motionRate = 0.0f;
     fb->_lastFeedbackTimestamp = HYD_GetControlTimestamp(fb);
     fb->_simLastFeedbackTick = fb->_simTick;
     HYD_StateReporter_SetSegmentTag(fb, fb->_activeSegment.segmentTag);
@@ -2733,22 +2758,32 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
         pumpFlowLimit = HYD_GetPumpFlowLimit(fb);
         pressureInput.targetPressure = rampOutput->rampedPressure;
         pressureInput.measuredPressure = fb->AXIS_REF.pressure;
-        /* Feedforward is a nominal holding flow, but it must not bypass the
-         * active process/pump cap when a low percentage is selected. */
-        pressureInput.feedforwardFlow = HYD_ClampReal(
-            segment->targetFlow, 0.0f, pressureInput.outputMax) / 3.5f;
         /* The pressure controller owns the reverse-flow policy.  Expose the
          * complete configured pump capability; the controller will set this
          * to zero when reverse relief is not currently allowed. */
         pressureInput.outputMin = HYD_GetPressureReliefFlow(fb);
         HYD_MotionControlFB_GetEffectivePumpConfig(fb, &pressureInput.flowToPumpSpeedGain,
                                                    &pressureInput.pumpSpeedLimit);
+        /* Feedforward is a nominal holding flow: the leak at the reference
+         * with ksys (parameter 34), otherwise an empirical share of the
+         * segment flow. It must not bypass the active process/pump cap. */
+        pressureInput.feedforwardFlow = (fb->_params.ksysBarPerRpm > 0.0f)
+            ? HYD_ClampReal(HYD_PressureController_HoldFlow(rampOutput->rampedPressure,
+                                                            fb->_params.ksysBarPerRpm,
+                                                            pressureInput.flowToPumpSpeedGain),
+                            0.0f, pressureInput.outputMax)
+            : HYD_ClampReal(segment->targetFlow, 0.0f, pressureInput.outputMax) *
+                  HYD_PRESSURE_LEGACY_FF_FLOW_RATIO;
         pressureInput.systemGainBarPerRpm = fb->_params.ksysBarPerRpm;
         HYD_MotionControl_GetPumpFeedback(&pressureInput.pumpFeedback);
         pressureInput.targetPressureRate = rampOutput->rampedPressureRate;
         pressureInput.kqBarPerSecRpm = fb->_params.kqBarPerSecRpm;
         pressureInput.pumpRippleOrder = (HYD_UINT8)fb->_params.pumpRippleOrder;
         pressureInput.rippleComp = &fb->_pressureRippleComp;
+        /* Parameter 44 is also the low/high-pressure boundary of the motion feed. */
+        pressureInput.motionFeedMaxTarget = fb->_params.pressurePushMinBar;
+        pressureInput.motionFeedMinVelocity = fb->_params.pressureMotionMinVel;
+        pressureInput.drivenVelocity = HYD_GetDrivenVelocity(fb);
         pressureInput.timestamp = HYD_GetCurrentSegmentTime(fb);
         HYD_PressureController_Execute(segment,
                                        &fb->_pressureController,
@@ -3543,6 +3578,7 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
         return;
     }
     deltaTime = HYD_GetRunningDeltaTime(fb);
+    HYD_UpdateMotionRate(fb, deltaTime);
 
     {
         HYD_REAL effectiveGain, effectiveLimit;
@@ -4150,6 +4186,7 @@ void HYD_MotionControlFB_Init(HYD_MotionControlFB* fb) {
     fb->_params.pressureReliefSpeedRpm = 0.0f;
     fb->_params.pressureNotchHz = 0.0f;
     fb->_params.pressurePushMinBar = 0.0f;
+    fb->_params.pressureMotionMinVel = 0.0f;
 
     /* Legacy defaults — used when pumpConfig/cylinderConfig are not configured.
      * pumpConfig and cylinderConfig are zero after memset — inactive by default. */
@@ -4792,6 +4829,7 @@ HYD_BOOL HYD_MotionControlFB_ReadParameter(const HYD_MotionControlFB* fb, int pa
         case HYD_PARAM_PRESSURE_RELIEF_SPEED:          *value = fb->_params.pressureReliefSpeedRpm; break;
         case HYD_PARAM_PRESSURE_NOTCH_HZ:              *value = fb->_params.pressureNotchHz; break;
         case HYD_PARAM_PRESSURE_PUSH_MIN_BAR:          *value = fb->_params.pressurePushMinBar; break;
+        case HYD_PARAM_PRESSURE_MOTION_MIN_VEL:        *value = fb->_params.pressureMotionMinVel; break;
         default: return false;
     }
     return true;
@@ -4973,6 +5011,10 @@ HYD_BOOL HYD_MotionControlFB_WriteParameter(HYD_MotionControlFB* fb, int paramNu
         case HYD_PARAM_PRESSURE_PUSH_MIN_BAR:
             if (!isfinite(value) || value < 0.0f) return false;
             fb->_params.pressurePushMinBar = value;
+            break;
+        case HYD_PARAM_PRESSURE_MOTION_MIN_VEL:
+            if (!isfinite(value) || value < 0.0f) return false;
+            fb->_params.pressureMotionMinVel = value;
             break;
         default: return false;
     }

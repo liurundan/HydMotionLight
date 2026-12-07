@@ -608,6 +608,7 @@ typedef enum {
     HYD_PARAM_PRESSURE_RELIEF_SPEED,    /* rpm; reverse pump speed for pressure relief, 0 uses HYD_PRESSURE_RELIEF_SPEED_RATIO x pump speed limit */
     HYD_PARAM_PRESSURE_NOTCH_HZ,        /* Hz; PI feedback notch centre (spec 2026-12-05 §4.2), model path only (parameter 37 > 0); 0 = off, else [HYD_PRESSURE_NOTCH_MIN_HZ, HYD_PRESSURE_NOTCH_MAX_HZ] */
     HYD_PARAM_PRESSURE_PUSH_MIN_BAR,    /* bar; pressure push/handover only for targets >= this (spec 2026-12-05 §4.1), 0 = off */
+    HYD_PARAM_PRESSURE_MOTION_MIN_VEL,  /* mm/s; pressure-segment motion flow feed below parameter 44 (docs/data_deg/bug3/105_PI低压模保提速方案.md §3), 0 = off */
     HYD_PARAM_COUNT
 } HYD_ParameterNumber;
 
@@ -651,6 +652,7 @@ typedef struct {
     HYD_REAL pressureReliefSpeedRpm;     /* rpm; reverse relief pump speed, 0 uses the built-in ratio */
     HYD_REAL pressureNotchHz;            /* Hz; PI feedback notch, 0 = off */
     HYD_REAL pressurePushMinBar;         /* bar; push/handover gate, 0 = off */
+    HYD_REAL pressureMotionMinVel;       /* mm/s; motion flow feed threshold, 0 = off */
 } HYD_MotionFBParams;
 
 /* ============================================================================

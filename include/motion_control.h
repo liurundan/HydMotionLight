@@ -367,6 +367,10 @@ typedef struct {
     HYD_MotionPlannerState _plannerState;
     HYD_PressureControllerState _pressureController;
     HYD_PressureRippleCompState _pressureRippleComp; /* learned pump ripple; kept across segments */
+    /* Pressure motion flow feed (parameter 45). _motionRate sits here and
+     * _motionPrevPosition before _params so the 8-byte members keep their
+     * alignment (.motionAlgoSection budget, test_fb_pool_budget). */
+    HYD_REAL _motionRate;          /* mm/s, filtered position rate, HYD_THRESH_PRESSURE_MOTION_RATE_TAU_S */
 
     /* --- Completion detection --- */
     HYD_TIME _completionCandidateStartTime;
@@ -402,6 +406,7 @@ typedef struct {
     uint16_t _recipeBatchId;
     HYD_BOOL _useSimulation;
     HYD_BOOL _configuredUseRecipe;
+    HYD_REAL _motionPrevPosition;  /* mm, position of the last running scan (motion flow feed) */
     HYD_MotionFBParams _params;
 
     /* --- Simulation feedback (test only) --- */

@@ -32,6 +32,10 @@ typedef struct {
     HYD_REAL kqBarPerSecRpm;        /* bar/s per rpm; > 0 with a non-RBF strategy selects the model path */
     HYD_UINT8 pumpRippleOrder;      /* ripples per pump revolution; 0 disables ripple compensation */
     HYD_PressureRippleCompState* rippleComp; /* learned ripple, owned by the caller; NULL disables it */
+    /* Motion flow feed (docs/data_deg/bug3/105_PI低压模保提速方案.md §3), model path only. */
+    HYD_REAL motionFeedMaxTarget;   /* bar, parameter 44: segment targets below it may feed; 0 disables */
+    HYD_REAL motionFeedMinVelocity; /* mm/s, parameter 45; 0 disables */
+    HYD_REAL drivenVelocity;        /* mm/s, filtered position rate along the drive direction */
 } HYD_PressureControllerInput;
 
 typedef struct {
@@ -58,6 +62,7 @@ typedef struct {
     HYD_UINT8 pushLagCount;    /* scans with reference − P above HYD_THRESH_PRESSURE_PUSH_LAG_BAR (padding byte) */
     HYD_REAL zeroDumpScale;    /* relief flow weight, 1 -> 0 while fading */
     HYD_REAL pushRate;         /* bar/s, push-only filtered dP/dt (HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA) */
+    HYD_REAL motionShare;      /* motion flow feed share s in [0, 1] (HYD_THRESH_PRESSURE_MOTION_*) */
     HYD_NotchFilter notch;     /* PI error feedback notch, parameter 43 (spec 2026-12-05 §4.2) */
 } HYD_PressureControllerState;
 
@@ -122,6 +127,11 @@ void HYD_PressureController_RequestTracking(HYD_PressureControllerState* state,
  * HYD_THRESH_PRESSURE_ZERO_TARGET_BAR): the caller restarts the pressure
  * reference at the measured pressure when the target leaves zero. */
 HYD_BOOL HYD_PressureController_IsZeroTargetActive(const HYD_PressureControllerState* state);
+/* Leak (holding) flow at the given pressure, p/(ksys·gain) [L/min]; 0 when
+ * ksys or gain is not a positive finite value. */
+HYD_REAL HYD_PressureController_HoldFlow(HYD_REAL pressure,
+                                         HYD_REAL ksysBarPerRpm,
+                                         HYD_REAL flowToPumpSpeedGain);
 /* Reference slope bounds for the profiled pressure ramp (spec 2026-11-23 §4.3):
  * rise = η·Kq_f·max(outputMax − P/R_f, r·outputMax),
  * fall = η·Kq_f·max(|reliefFlow| + P/R_f, r·outputMax),

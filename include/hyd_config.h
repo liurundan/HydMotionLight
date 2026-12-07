@@ -445,6 +445,13 @@ typedef HYD_REAL HYD_TIME;
 #define HYD_PRESSURE_MODE_MAX_FLOW_PERCENT 100.0f
 #endif
 
+/* 压力段名义保压前馈（src/motion_control.c；docs/data_deg/bug3/105_PI低压模保提速方案.md §4）。
+ * 配置了 ksys（参数 34）时前馈取参考压力下的泄漏流量 r/(ksys·G)；未辨识 ksys 的轴
+ * 沿用 2026-09 上机经验值：段流量（截到本段流量上限）的该比例。单位：无量纲。 */
+#ifndef HYD_PRESSURE_LEGACY_FF_FLOW_RATIO
+    #define HYD_PRESSURE_LEGACY_FF_FLOW_RATIO (1.0f / 3.5f)
+#endif
+
 /* --- 压力限制保护阈值（src/output_limiter.c） --- */
 
 /* 速度段限压 PI（spec 2026-11-26 §4–§5）：Q = min(Q_v, Kp·(Plim − P) + I)，
@@ -576,6 +583,28 @@ typedef HYD_REAL HYD_TIME;
 /* 再次进入推进时，压力变化率须低于该值，表示压力被机构吃住。单位：bar/s。 */
 #ifndef HYD_THRESH_PRESSURE_PUSH_STALL_RATE
     #define HYD_THRESH_PRESSURE_PUSH_STALL_RATE 200.0f
+#endif
+
+/* --- 压力段运动流量前馈（src/pressure_controller.c、src/motion_control.c；
+ *     docs/data_deg/bug3/105_PI低压模保提速方案.md §3） ---
+ * 参数 45 > 0、参数 44 > 0 且段目标 < 参数 44 时启用（模型路径、非推进、非卸压）。
+ * 预测压力 P + max(dP/dt, 0)·Td ≤ T − MARGIN 且轴沿驱动方向的位置变化率 ≥ 参数 45 时，
+ * 前馈份额 s 在 RAMP 时间内升到 1，泵流量补到本段流量上限；预测压力越线的当拍 s = 0。
+ * dP/dt 与推进判据共用，Td = HYD_PRESSURE_REF_DELAY_SAMPLES × 1 ms。 */
+
+/* 切断余量：预测压力高于 T − MARGIN 即撤出前馈。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_MOTION_MARGIN_BAR
+    #define HYD_THRESH_PRESSURE_MOTION_MARGIN_BAR 1.5f
+#endif
+
+/* 份额 s 从 0 到 1 的渐入时间，也是停止运动后的慢退时间。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_MOTION_RAMP_S
+    #define HYD_THRESH_PRESSURE_MOTION_RAMP_S 0.05f
+#endif
+
+/* 运动判据用的位置变化率一阶滤波时间常数。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_MOTION_RATE_TAU_S
+    #define HYD_THRESH_PRESSURE_MOTION_RATE_TAU_S 0.01f
 #endif
 
 /* --- 泵轴角同步纹波补偿（src/pressure_ripple_comp.c；spec 2026-11-23 §4.5） --- */

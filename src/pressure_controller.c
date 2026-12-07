@@ -666,16 +666,25 @@ static HYD_BOOL HYD_IsModelPathActive(const HYD_PressureResolvedConfig* config,
            isfinite(input->flowToPumpSpeedGain) && input->flowToPumpSpeedGain > 0.0;
 }
 
+HYD_REAL HYD_PressureController_HoldFlow(HYD_REAL pressure,
+                                         HYD_REAL ksysBarPerRpm,
+                                         HYD_REAL flowToPumpSpeedGain)
+{
+    if (!isfinite(ksysBarPerRpm) || !(ksysBarPerRpm > 0.0) ||
+        !isfinite(flowToPumpSpeedGain) || !(flowToPumpSpeedGain > 0.0)) {
+        return 0.0;
+    }
+    return pressure / (ksysBarPerRpm * flowToPumpSpeedGain);
+}
+
 /* Qff = ṙ/Kq_f + r/R_f, Kq_f = Kq·G, R_f = ksys·G (ksys = 0 drops the leak term). */
 static HYD_REAL HYD_ResolveModelFeedforward(const HYD_PressureControllerInput* input)
 {
     HYD_REAL gain = input->flowToPumpSpeedGain;
-    HYD_REAL feedforward = input->targetPressureRate / (input->kqBarPerSecRpm * gain);
 
-    if (isfinite(input->systemGainBarPerRpm) && input->systemGainBarPerRpm > 0.0) {
-        feedforward += input->targetPressure / (input->systemGainBarPerRpm * gain);
-    }
-    return feedforward;
+    return input->targetPressureRate / (input->kqBarPerSecRpm * gain) +
+           HYD_PressureController_HoldFlow(input->targetPressure,
+                                           input->systemGainBarPerRpm, gain);
 }
 
 /* Returns the reference from HYD_PRESSURE_REF_DELAY_SAMPLES scans ago. The
@@ -717,6 +726,48 @@ static void HYD_StopPush(HYD_PressureControllerState* state)
 {
     state->pushActive = HYD_FALSE;
     state->pushLagCount = 0U;
+}
+
+/* Motion flow feed (docs/data_deg/bug3/105_PI低压模保提速方案.md §3): while the
+ * axis moves along its drive direction below the push gate, a share s of the
+ * room between the model feedforward and the flow cap is fed forward, so free
+ * motion runs at the segment flow and the pressure acts as a limit. s drops to
+ * 0 in the scan the predicted pressure P + max(dP/dt, 0)·Td passes
+ * T − HYD_THRESH_PRESSURE_MOTION_MARGIN_BAR. A tracking scan seeds s from the
+ * tracked flow (bumpless entry from motion). Returns the feed flow [L/min]. */
+static HYD_REAL HYD_ResolveMotionFeed(const HYD_MotionSegment* segment,
+                                      HYD_PressureControllerState* state,
+                                      const HYD_PressureControllerInput* input,
+                                      HYD_REAL modelFeedforward,
+                                      HYD_REAL outputMax,
+                                      HYD_BOOL trackingRequested,
+                                      HYD_REAL trackedOutputFlow,
+                                      HYD_REAL dt)
+{
+    HYD_REAL target = segment->targetPressure;
+    HYD_REAL room = outputMax - modelFeedforward;
+    HYD_REAL rate = (state->pushRate > 0.0f) ? state->pushRate : 0.0f;
+    HYD_REAL step = dt / HYD_THRESH_PRESSURE_MOTION_RAMP_S;
+
+    if (!(input->motionFeedMinVelocity > 0.0f) || !(input->motionFeedMaxTarget > 0.0f) ||
+        !(target < input->motionFeedMaxTarget) || state->pushActive || state->reliefActive ||
+        !(room > 0.0f) ||
+        !(input->measuredPressure + rate * HYD_PUSH_TD <=
+          target - HYD_THRESH_PRESSURE_MOTION_MARGIN_BAR)) {
+        state->motionShare = 0.0f;
+        return 0.0f;
+    }
+    if (input->drivenVelocity >= input->motionFeedMinVelocity) {
+        if (trackingRequested) {
+            HYD_REAL seed = HYD_ClampReal((trackedOutputFlow - modelFeedforward) / room, 0.0, 1.0);
+            if (seed > state->motionShare) state->motionShare = seed;
+        }
+        state->motionShare += step;
+    } else {
+        state->motionShare -= step;
+    }
+    state->motionShare = HYD_ClampReal(state->motionShare, 0.0, 1.0);
+    return state->motionShare * room;
 }
 
 HYD_BOOL HYD_PressureController_ResolveRateLimits(HYD_REAL kqBarPerSecRpm,
@@ -984,13 +1035,16 @@ static void HYD_WriteModelDebug(const HYD_PressureControllerInput* input,
                                 HYD_REAL rippleFlow,
                                 const HYD_PressureRippleCompOutput* ripple,
                                 HYD_REAL error,
-                                HYD_BOOL pushing)
+                                HYD_BOOL pushing,
+                                HYD_REAL motionFlow)
 {
     HYD_Debug_SetValue(0U, (float)input->targetPressure);
     HYD_Debug_SetValue(1U, (float)input->targetPressureRate);
     HYD_Debug_SetValue(2U, (float)feedforwardFlow);
     HYD_Debug_SetValue(3U, (float)feedbackFlow);
-    HYD_Debug_SetValue(4U, (float)rippleFlow);
+    /* Slot 4: ripple flow with compensation on (parameter 39 > 0), otherwise
+     * the motion flow feed (included in slot 2). */
+    HYD_Debug_SetValue(4U, (input->pumpRippleOrder > 0U) ? (float)rippleFlow : (float)motionFlow);
     HYD_Debug_SetValue(5U, (float)ripple->amplitude[0]);
     /* Slot 6: second ripple amplitude with compensation on (parameter 39 > 0),
      * otherwise the push state (spec 2026-12-05 §4.4). */
@@ -1024,6 +1078,7 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
     HYD_REAL rippleFlow = 0.0;
     HYD_PressureRippleCompOutput rippleOutput;
     HYD_REAL notchedPressure;
+    HYD_REAL motionFlow = 0.0;
 
     if (output == NULL) return;
 
@@ -1043,7 +1098,10 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
      * is current whenever the PI uses it (spec 2026-12-05 §4.2). */
     notchedPressure = HYD_NotchFilter_Step(&state->notch, input->measuredPressure);
 
-    if (HYD_ExecuteZeroTargetDump(segment, state, input, output)) return;
+    if (HYD_ExecuteZeroTargetDump(segment, state, input, output)) {
+        state->motionShare = 0.0f;
+        return;
+    }
 
     HYD_UpdateReliefState(state, input);
     HYD_ResolvePressureControllerConfig(segment, state, input, &config);
@@ -1079,6 +1137,15 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
                          (state->activeStrategy != config.strategy));
 
     trackedOutputFlow = HYD_ClampReal(state->previousOutput, config.outputMin, config.outputMax);
+
+    if (modelActive) {
+        motionFlow = HYD_ResolveMotionFeed(segment, state, input, feedforwardFlow,
+                                           config.outputMax, trackingRequested,
+                                           trackedOutputFlow, config.dt);
+        feedforwardFlow += motionFlow;
+    } else {
+        state->motionShare = 0.0f;
+    }
 
     output->appliedStrategy = config.strategy;
     output->targetPressure = input->targetPressure;
@@ -1189,7 +1256,7 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
             input->rippleComp->lastClipped = true;
         }
         HYD_WriteModelDebug(input, feedforwardFlow, output->feedbackFlow, 0.0f,
-                            &rippleOutput, error, HYD_TRUE);
+                            &rippleOutput, error, HYD_TRUE, motionFlow);
         state->initialized = true;
         state->trackingRequested = false;
         state->previousError = error;
@@ -1296,7 +1363,7 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
         output->referencePressureRate = input->targetPressureRate;
         output->rippleCompFlow = rippleFlow;
         HYD_WriteModelDebug(input, feedforwardFlow, output->feedbackFlow, rippleFlow,
-                            &rippleOutput, error, HYD_FALSE);
+                            &rippleOutput, error, HYD_FALSE, motionFlow);
     }
 
     state->initialized = true;

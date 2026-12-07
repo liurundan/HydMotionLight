@@ -345,7 +345,8 @@ static void test_pressure_notch_and_push_parameters_roundtrip_and_validation(voi
 
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_NOTCH_HZ, 43, "Notch centre is parameter 43");
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 44, "Push gate is parameter 44");
-    ASSERT_EQ((int)HYD_PARAM_COUNT, 45, "Parameter count follows parameter 44");
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_MOTION_MIN_VEL, 45, "Motion feed threshold is parameter 45");
+    ASSERT_EQ((int)HYD_PARAM_COUNT, 46, "Parameter count follows parameter 45");
 
     ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, &value),
                 "Notch centre should be readable");
@@ -377,6 +378,20 @@ static void test_pressure_notch_and_push_parameters_roundtrip_and_validation(voi
                 "Negative push gate should be rejected");
     ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, INFINITY),
                 "Non-finite push gate should be rejected");
+
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, &value),
+                "Motion feed threshold should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Motion feed defaults to off");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, 0.5f),
+                "0.5 mm/s should be accepted");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, &value);
+    ASSERT_FLOAT_EQ(value, 0.5f, 0.0f, "Motion feed threshold should round-trip in mm/s");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, -0.1f),
+                "Negative motion feed threshold should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, NAN),
+                "Non-finite motion feed threshold should be rejected");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, &value);
+    ASSERT_FLOAT_EQ(value, 0.5f, 0.0f, "Rejected writes keep 0.5 mm/s");
 }
 
 static void test_pressure_controller_type_validation(void) {
