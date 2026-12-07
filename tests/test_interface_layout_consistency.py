@@ -239,19 +239,26 @@ def main() -> int:
         for variable in section
         if local_name(variable.tag) == "variable"
     ]
-    expected_references = ["PRESSUREREFERENCE", "FLOWREFERENCE", "VELOCITYREFERENCE"]
-    if status_outputs[-3:] != expected_references:
-        print(f"HYD_ReadStatus runtime reference outputs {status_outputs[-3:]} != {expected_references}")
+    expected_status_outputs = {
+        "PRESSUREREFERENCE": "REAL",
+        "FLOWREFERENCE": "REAL",
+        "VELOCITYREFERENCE": "REAL",
+        "COMMANDID": "UDINT",
+        "COMMANDKIND": "INT",
+    }
+    expected_tail = list(expected_status_outputs)
+    if status_outputs[-len(expected_tail):] != expected_tail:
+        print(f"HYD_ReadStatus expected trailing outputs {expected_tail}, got {status_outputs}")
         return 1
-    for field in expected_references:
+    for field, iec_type in expected_status_outputs.items():
         variable = next(
             (variable for variable in status_pou.iter()
              if local_name(variable.tag) == "variable" and
              variable.attrib.get("name") == field),
             None,
         )
-        if variable is None or not any(local_name(child.tag) == "REAL" for child in variable.iter()):
-            print(f"expected HYD_ReadStatus {field} to be REAL in XML")
+        if variable is None or not any(local_name(child.tag) == iec_type for child in variable.iter()):
+            print(f"expected HYD_ReadStatus {field} to be {iec_type} in XML")
             return 1
         if f"data__->{field},0,retain" not in plc_source[init_start:init_end]:
             print(f"expected generated HYD_READSTATUS initializer to clear {field}")
