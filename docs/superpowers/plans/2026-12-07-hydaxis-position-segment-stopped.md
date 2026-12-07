@@ -10,6 +10,21 @@
 
 **规格**　实施前读取提交 `e5b4f2c` 中的[位置段停稳规格](../specs/2026-12-07-hydaxis-position-segment-stopped-design.md)。
 
+## 实施与验证记录
+
+生产 ST 提交为 `d9e68f8`。使用 matiec 0.1 编译生产扫描逻辑、脚本化底层回执执行 36 个场景，并用单入口配置复测第 20 个场景，合计 37 轮、425 次扫描。启用该测试后，unixgcc 的 73 项 CTest 全部通过。另一组离线联调使用 PLCopen XML 的实际 C 调用、项目的 HydroMotionLib 和内置直压轴仿真；20 mm 零终速自然定位和 80 mm 非零终速段途中 Stop 后的下一段分别只产生一个 Execute 上升沿。
+
+在 WSL 中将 `MATIEC_IEC2C` 设为主机 iec2c 的绝对路径，`MATIEC_LIB` 设为同时包含 `ieclib.txt` 和 `C/iec_std_lib.h` 的目录。用下列命令注册逐扫描回归并生成可读的 CSV。没有 matiec 时，默认 CTest 仍运行 C 库和 ST 源码契约测试。
+
+```bash
+cmake --preset unixgcc -DMATIEC_IEC2C="$MATIEC_IEC2C" -DMATIEC_LIB="$MATIEC_LIB"
+cmake --build --preset unixgcc
+ctest --test-dir out/build/unixgcc --output-on-failure
+python3 tests/iec/run_hydaxis_segment_stopped.py --iec2c "$MATIEC_IEC2C" --matiec-lib "$MATIEC_LIB" --trace out/hydaxis_segment_stopped_scans.csv
+```
+
+**共享轴归属仍待解决。** 两个反例均用真实 HydroMotionLib 复现。在同模式 Execute 低拍后，外部 Move 在第 29 扫描接管，本地 Stop 停掉外部 Move，封装在第 181 扫描误报本段停稳。在另一轮中，本地 Stop 的编号是 2，外部 Move 接管后它仍保持 Busy。第 53 扫描另一实例发出编号 5 的 Stop，本地封装在第 155 扫描把编号 5 的完成归给了编号 2。现有 C 适配器只核对当前命令种类为 Stop。如果没有后续 Stop，本实例也可能一直等待。单命令源路径已通过验收，多命令源还需补上原位置段及本次 Stop 的命令身份核对。复现记录位于工作树的 `out/verification/hydaxis-segment-stopped/real-core/race-low.csv` 和 `race-busy.csv`。
+
 ## 全局约束
 
 - 在 `FB_HydAxis.VAR_OUTPUT` 末尾追加 `bSegmentStopped : BOOL`，初值 FALSE。保留现有工艺输入、`bBusy`、`bDone`、`bPositionReached` 和 `bStandStillOrAllowUpdate` 的调用契约。
