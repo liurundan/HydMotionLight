@@ -257,8 +257,11 @@ typedef HYD_REAL HYD_TIME;
  * rebuild all objects against the headers shipped with the static library.
  * ABI 3 (2026-11-18): the HYD_MoveContinuousAbsolute IEC layout gained
  * PUMPFLOWPERCENT; PLC projects must be regenerated from the new
- * pousHydMotion.xml. */
-#define HYD_ABI_VERSION 3
+ * pousHydMotion.xml.
+ * ABI 4 (2026-12-07): command ownership adds core state and fields to the
+ * HYD_MoveContinuousAbsolute, HYD_Stop, and HYD_ReadStatus IEC layouts.
+ * Regenerate PLC code using the matching pousHydMotion.xml. */
+#define HYD_ABI_VERSION 4
 
 /* 构建时间戳 */
 #ifdef HYD_VERSION_BUILD_TIME
