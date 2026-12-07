@@ -1391,8 +1391,11 @@ static void HYD_RecordDirectExecutionCompleted(HYD_MotionControlFB* fb) {
         return;
     }
 
-    fb->_directCompletedTicket.ticket = fb->_directOwnerTicket;
+    fb->_directCompletedTicket.ticket = fb->_executionId;
     fb->_directCompletedTicket.kind = fb->_directOwnerKind;
+    fb->_directCompletedTicket.consumed = false;
+    fb->_directCompletedTicket.positionReached = fb->_directContinuousAbsolute.positionReachedLatched;
+    fb->_directCompletedTicket.inEndVelocity = fb->_directContinuousAbsolute.inEndVelocityLatched;
 }
 
 static void HYD_RecordPreemptedDirectTicket(HYD_MotionControlFB* fb,
@@ -1982,6 +1985,13 @@ static HYD_BOOL HYD_PrimeSegmentControllers(HYD_MotionControlFB* fb,
     return true;
 }
 
+static void HYD_AdvanceExecutionId(HYD_MotionControlFB* fb) {
+    ++fb->_executionId;
+    if ((uint16_t)fb->_executionId == 0U) {
+        ++fb->_executionId;
+    }
+}
+
 static HYD_BOOL HYD_BeginSegment(HYD_MotionControlFB* fb,
                                  size_t segmentIndex,
                                  HYD_TIME timestamp,
@@ -2081,11 +2091,15 @@ static HYD_BOOL HYD_BeginSegment(HYD_MotionControlFB* fb,
         }
     }
 
-    fb->_executionId++;
+    HYD_AdvanceExecutionId(fb);
     if (resolvedSource == HYD_SEGMENT_SOURCE_DIRECT) {
         fb->_directOwnerKind = HYD_InferDirectCommandKindFromSegment(sourceSegment);
         fb->_directSessionState = HYD_DIRECT_SESSION_RUNNING;
-        fb->_directOwnerTicket = fb->_executionId;
+        fb->_directOwnerTicket = (uint16_t)fb->_executionId;
+    } else {
+        fb->_directOwnerTicket = 0U;
+        fb->_directOwnerKind = HYD_DIRECT_CMD_NONE;
+        fb->_directSessionState = HYD_DIRECT_SESSION_IDLE;
     }
     return true;
 }
@@ -2299,7 +2313,7 @@ static void HYD_AbortNow(HYD_MotionControlFB* fb,
                                        timestamp,
                                        NULL,
                                        &fb->STATE.references);
-    fb->_executionId++;
+    HYD_AdvanceExecutionId(fb);
     /* External ABORT terminates the current recipe batch — bump
      * _recipeBatchId so the IEC adapter detects ownership loss on any
      * outer MoveProfile FB. */
@@ -2420,12 +2434,12 @@ static HYD_BOOL HYD_MotionControlFB_ConsumePendingCommand(HYD_MotionControlFB* f
                                                 fb->_directOwnerTicket,
                                                 fb->_directOwnerKind);
             }
-            fb->_executionId++;
+            HYD_AdvanceExecutionId(fb);
             /* STOP preempts any active recipe segment — bump
              * _recipeBatchId so the outer MoveProfile observes ownership
              * loss even though _activeSegmentSource stays RECIPE. */
             fb->_recipeBatchId++;
-            fb->_directOwnerTicket = fb->_executionId;
+            fb->_directOwnerTicket = (uint16_t)fb->_executionId;
             fb->_directOwnerKind = HYD_DIRECT_CMD_STOP;
             HYD_ClearContinuousAbsoluteContext(&fb->_directContinuousAbsolute);
             fb->_directSessionState = HYD_DIRECT_SESSION_STOPPING;
@@ -4020,12 +4034,11 @@ static HYD_BOOL HYD_RequestStopCommand(HYD_MotionControlFB* fb,
         return false;
     }
 
+    if (!HYD_RequestCommandQueue(fb, HYD_CMD_STOP, 0U, timestamp, &fb->STATE.references)) {
+        return false;
+    }
     fb->_stopDeceleration = HYD_NormalizeMotionTimeMs(deceleration);
-    return HYD_RequestCommandQueue(fb,
-                                   HYD_CMD_STOP,
-                                   0U,
-                                   timestamp,
-                                   &fb->STATE.references);
+    return true;
 }
 
 static HYD_BOOL HYD_RequestResumeCommand(HYD_MotionControlFB* fb,
@@ -4238,6 +4251,7 @@ void HYD_MotionControlFB_SoftReset(HYD_MotionControlFB* fb) {
     HYD_UINT8 savedMechanismType;
     HYD_UINT8 savedMechanismSlot;
     HYD_UINT16 savedMechanismConfigVersion;
+    uint32_t savedExecutionId;
 
     if (fb == NULL) {
         return;
@@ -4267,10 +4281,12 @@ void HYD_MotionControlFB_SoftReset(HYD_MotionControlFB* fb) {
     savedMechanismType = fb->mechanismType;
     savedMechanismSlot = fb->mechanismSlot;
     savedMechanismConfigVersion = fb->STATE.mechanismConfigVersion;
+    savedExecutionId = fb->_executionId;
 
     /* 2. Full memset to clear all runtime state cleanly */
     (void)memset(fb, 0, sizeof(*fb));
     fb->_lastFeedbackTimestamp = -1.0;  /* sentinel: not yet valid */
+    fb->_executionId = savedExecutionId;
     fb->_simulationCycleTime = savedSimulationCycleTime;
     fb->_useFixedCycleTime = savedUseFixedCycleTime;
     fb->_lastActiveDirection = savedLastActiveDirection;  /* 保留方向记忆 */
@@ -5235,6 +5251,24 @@ HYD_DirectSessionState HYD_MotionControlFB_GetDirectSessionState(const HYD_Motio
     return (fb != NULL) ? fb->_directSessionState : HYD_DIRECT_SESSION_IDLE;
 }
 
+uint32_t HYD_MotionControlFB_GetDirectCommandId(const HYD_MotionControlFB* fb) {
+    if (fb == NULL || fb->_directOwnerKind == HYD_DIRECT_CMD_NONE ||
+        fb->_directOwnerTicket == 0U || fb->_directOwnerTicket != (uint16_t)fb->_executionId ||
+        fb->STATE.faultActive) {
+        return 0U;
+    }
+    switch (fb->FB_STATE) {
+        case HYD_FB_STATE_STARTING:
+        case HYD_FB_STATE_RUNNING:
+        case HYD_FB_STATE_HOLD:
+        case HYD_FB_STATE_SEGMENT_COMPLETE:
+        case HYD_FB_STATE_DONE:
+            return fb->_executionId;
+        default:
+            return 0U;
+    }
+}
+
 uint16_t HYD_MotionControlFB_GetDirectOwnerTicket(const HYD_MotionControlFB* fb) {
     return (fb != NULL) ? fb->_directOwnerTicket : 0U;
 }
@@ -5261,22 +5295,20 @@ HYD_BOOL HYD_MotionControlFB_WasDirectTicketPreempted(const HYD_MotionControlFB*
 HYD_BOOL HYD_MotionControlFB_WasDirectTicketCompleted(const HYD_MotionControlFB* fb,
                                                       uint16_t ticket,
                                                       HYD_DirectCommandKind kind) {
-    return (fb != NULL) &&
-           fb->_directCompletedTicket.ticket == ticket &&
+    return fb != NULL && ticket != 0U && !fb->_directCompletedTicket.consumed &&
+           (uint16_t)fb->_directCompletedTicket.ticket == ticket &&
            fb->_directCompletedTicket.kind == kind;
 }
 
 HYD_BOOL HYD_MotionControlFB_ConsumeDirectTicketCompleted(HYD_MotionControlFB* fb,
                                                           uint16_t ticket,
                                                           HYD_DirectCommandKind kind) {
-    if (fb == NULL ||
-        fb->_directCompletedTicket.ticket != ticket ||
-        fb->_directCompletedTicket.kind != kind) {
+    if (!HYD_MotionControlFB_WasDirectTicketCompleted(fb, ticket, kind)) {
         return false;
     }
 
-    fb->_directCompletedTicket.ticket = 0U;
-    fb->_directCompletedTicket.kind = HYD_DIRECT_CMD_NONE;
+    /* Legacy WORD callers consume once. Keep the full receipt for its V2 owner. */
+    fb->_directCompletedTicket.consumed = true;
     return true;
 }
 

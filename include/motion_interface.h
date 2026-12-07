@@ -162,11 +162,14 @@ typedef struct {
   __DECLARE_VAR(SINT,AXISID)
   __DECLARE_VAR(BOOL,EXECUTE)
   __DECLARE_VAR(REAL,DECELERATION)
+  /* Zero stops the selected axis. A nonzero ID must match after the internal scan. */
+  __DECLARE_VAR(UDINT,EXPECTEDCOMMANDID)
   __DECLARE_VAR(BOOL,DONE)
   __DECLARE_VAR(BOOL,BUSY)
   __DECLARE_VAR(BOOL,COMMANDABORTED)
   __DECLARE_VAR(BOOL,ERROR)
   __DECLARE_VAR(WORD,ERRORID)
+  __DECLARE_VAR(UDINT,COMMANDID)
 
   // FB private variables - TEMP, private and located variables
   __DECLARE_VAR(BOOL,EXECUTE0)
@@ -280,6 +283,7 @@ typedef struct {
   __DECLARE_VAR(BOOL,COMMANDABORTED)
   __DECLARE_VAR(BOOL,ERROR)
   __DECLARE_VAR(WORD,ERRORID)
+  __DECLARE_VAR(UDINT,COMMANDID)
 
   __DECLARE_VAR(BOOL,EXECUTE0)
   __DECLARE_VAR(BOOL,INENDVELOCITY0)
@@ -601,6 +605,8 @@ typedef struct {
   __DECLARE_VAR(REAL,PRESSUREREFERENCE)
   __DECLARE_VAR(REAL,FLOWREFERENCE)
   __DECLARE_VAR(REAL,VELOCITYREFERENCE)
+  __DECLARE_VAR(UDINT,COMMANDID)
+  __DECLARE_VAR(INT,COMMANDKIND)
 
   // FB private variables - TEMP, private and located variables
 
@@ -763,11 +769,14 @@ extern void __mcl_cmd_ReadToggleMechanism(HYD_READTOGGLEMECHANISM *data__);
 extern void __mcl_cmd_ReadMaxTemplateVelocity(HYD_READMAXTEMPLATEVELOCITY *data__);
 extern void __mcl_cmd_LoadProfile(HYD_LOADPROFILE *data__);
 extern void __mcl_cmd_MoveProfile(HYD_MOVEPROFILE *data__);
-extern void __mcl_cmd_Stop(HYD_STOP *data__);
+/* Recompiled C clients use V2 layouts. The original symbols serve V1 PLC binaries. */
+#define __mcl_cmd_Stop __mcl_cmd_Stop_v2
+extern void __mcl_cmd_Stop_v2(HYD_STOP *data__);
 extern void __mcl_cmd_Hold(HYD_HOLD *data__);
 extern void __mcl_cmd_Resume(HYD_RESUME *data__);
 extern void __mcl_cmd_MoveAbsolute(HYD_MOVEABSOLUTE *data__);
-extern void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__);
+#define __mcl_cmd_MoveContinuousAbsolute __mcl_cmd_MoveContinuousAbsolute_v2
+extern void __mcl_cmd_MoveContinuousAbsolute_v2(HYD_MOVECONTINUOUSABSOLUTE *data__);
 extern void __mcl_cmd_Reset(HYD_RESET *data__);
 extern void __mcl_cmd_MoveVelocity(HYD_MOVEVELOCITY *data__);
 extern void __mcl_cmd_PressureHandle(HYD_PRESSUREHANDLE *data__);
@@ -775,7 +784,8 @@ extern void __mcl_cmd_SetAxisFeedback(HYD_SETAXISFEEDBACK *data__);
 extern void __mcl_cmd_SetPumpFeedback(HYD_SETPUMPFEEDBACK *data__);
 extern void __mcl_cmd_GetPumpRequest(HYD_GETPUMPREQUEST *data__);
 
-extern void __mcl_cmd_ReadStatus(HYD_READSTATUS* data__);
+#define __mcl_cmd_ReadStatus __mcl_cmd_ReadStatus_v2
+extern void __mcl_cmd_ReadStatus_v2(HYD_READSTATUS* data__);
 extern void __mcl_cmd_ReadError(HYD_READERROR* data__);
 extern void __mcl_cmd_ReadSimFeedback(HYD_READSIMFEEDBACK* data__);
 extern void __mcl_cmd_ReadDebug(HYD_READDEBUG* data__);

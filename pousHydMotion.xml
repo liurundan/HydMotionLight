@@ -297,6 +297,7 @@
 								<REAL />
 							</type>
 						</variable>
+						<variable name="EXPECTEDCOMMANDID"><type><UDINT /></type></variable>
 					</inputVars>
 					<outputVars>
 						<variable name="DONE">
@@ -324,6 +325,7 @@
 								<WORD />
 							</type>
 						</variable>
+						<variable name="COMMANDID"><type><UDINT /></type></variable>
 					</outputVars>
 					<localVars>
 						<variable name="Execute0">
@@ -350,7 +352,7 @@
 				</interface>
 				<body>
 					<ST>
-						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_Stop(HYD_STOP *data__);	__mcl_cmd_Stop(data__);	 }}	]]></xhtml:p>
+						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_Stop_v2(HYD_STOP *data__);	__mcl_cmd_Stop_v2(data__);	 }}	]]></xhtml:p>
 					</ST>
 				</body>
 			</pou>
@@ -625,6 +627,7 @@
 						<variable name="COMMANDABORTED"><type><BOOL /></type></variable>
 						<variable name="ERROR"><type><BOOL /></type></variable>
 						<variable name="ERRORID"><type><WORD /></type></variable>
+						<variable name="COMMANDID"><type><UDINT /></type></variable>
 					</outputVars>
 					<localVars>
 						<variable name="EXECUTE0"><type><BOOL /></type></variable>
@@ -635,7 +638,7 @@
 					</localVars>
 				</interface>
 				<body>
-					<ST><![CDATA[{{ extern void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE*); __mcl_cmd_MoveContinuousAbsolute(data__); }} ]]></ST>
+					<ST><![CDATA[{{ extern void __mcl_cmd_MoveContinuousAbsolute_v2(HYD_MOVECONTINUOUSABSOLUTE*); __mcl_cmd_MoveContinuousAbsolute_v2(data__); }} ]]></ST>
 				</body>
 			</pou>
 			<pou name="HYD_MoveVelocity" pouType="functionBlock">
@@ -1349,11 +1352,13 @@
 						<variable name="PRESSUREREFERENCE"><type><REAL /></type></variable>
 						<variable name="FLOWREFERENCE"><type><REAL /></type></variable>
 						<variable name="VELOCITYREFERENCE"><type><REAL /></type></variable>
+						<variable name="COMMANDID"><type><UDINT /></type></variable>
+						<variable name="COMMANDKIND"><type><INT /></type></variable>
 					</outputVars>
 				</interface>
 				<body>
 					<ST>
-						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_ReadStatus(HYD_READSTATUS*); __mcl_cmd_ReadStatus(data__); }} ]]></xhtml:p>
+						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_ReadStatus_v2(HYD_READSTATUS*); __mcl_cmd_ReadStatus_v2(data__); }} ]]></xhtml:p>
 					</ST>
 				</body>
 				<documentation><![CDATA[Reads axis status. With HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY enabled, MAXFLOW reports pump hardware capacity in L/min from the last applicable control cycle. It returns 0 in the default build.]]></documentation>

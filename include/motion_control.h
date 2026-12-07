@@ -115,10 +115,11 @@
  * - RESET: handled by RESET input and consumed on the next Cycle()/Scan()/Execute()
  *
  * Execution identity contract (IEC adapter ownership tracking):
- * The FB exposes two distinct uint16_t epochs that the IEC adapter
+ * The FB exposes two distinct epochs that the IEC adapter
  * (motion_interface.c) uses to detect command takeover.
  * - _executionId:
- *   Per-segment execution epoch. Advances on EVERY successful
+ *   32-bit per-axis epoch, preserved across soft reset. Low word zero is
+ *   reserved for older IEC commands. Advances on EVERY successful
  *   HYD_BeginSegment, including recipe NextSegment. Used by
  *   direct-command paths (MoveAbsolute / MoveVelocity / PressureHandle /
  *   Stop) where each new segment represents a brand-new direct session.
@@ -218,6 +219,14 @@ typedef struct {
     uint16_t ticket;
     HYD_DirectCommandKind kind;
 } HYD_DirectTicketRecord;
+
+typedef struct {
+    uint32_t ticket;
+    HYD_UINT8 kind; /* HYD_DirectCommandKind, kept compact in the per-axis pool */
+    HYD_BOOL positionReached;
+    HYD_BOOL inEndVelocity;
+    HYD_BOOL consumed;
+} HYD_DirectCompletionRecord;
 
 typedef struct {
     HYD_UINT16 flags;
@@ -336,7 +345,7 @@ typedef struct {
     HYD_DirectCommandKind _directOwnerKind;
     HYD_DirectSessionState _directSessionState;
     uint16_t _directOwnerTicket;
-    HYD_DirectTicketRecord _directCompletedTicket;
+    HYD_DirectCompletionRecord _directCompletedTicket;
     HYD_DirectTicketRecord _directPreemptedTickets[HYD_DIRECT_PREEMPTED_HISTORY_CAPACITY];
     HYD_UINT8 _directPreemptedCount;
     HYD_ContinuousAbsoluteContext _directContinuousAbsolute;
@@ -402,7 +411,7 @@ typedef struct {
     HYD_UINT8 _index;
     HYD_UINT8 mechanismType;
     HYD_UINT8 mechanismSlot;
-    uint16_t _executionId;
+    uint32_t _executionId;
     uint16_t _recipeBatchId;
     HYD_BOOL _useSimulation;
     HYD_BOOL _configuredUseRecipe;
@@ -517,6 +526,8 @@ HYD_BOOL HYD_MotionControlFB_AcknowledgeDiagnostics(HYD_MotionControlFB* fb);
 
 HYD_DirectCommandKind HYD_MotionControlFB_GetDirectOwnerKind(const HYD_MotionControlFB* fb);
 HYD_DirectSessionState HYD_MotionControlFB_GetDirectSessionState(const HYD_MotionControlFB* fb);
+/* Current direct command, including its retained completion. Zero means no owner. */
+uint32_t HYD_MotionControlFB_GetDirectCommandId(const HYD_MotionControlFB* fb);
 uint16_t HYD_MotionControlFB_GetDirectOwnerTicket(const HYD_MotionControlFB* fb);
 HYD_BOOL HYD_MotionControlFB_WasDirectTicketPreempted(const HYD_MotionControlFB* fb,
                                                       uint16_t ticket,
