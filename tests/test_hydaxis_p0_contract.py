@@ -30,6 +30,32 @@ class HydAxisTimeContractTest(unittest.TestCase):
         self.assertNotIn("DECELERATION := 99999.0", SOURCE)
         self.assertIn("rEmergencyStopTimeMs : REAL := 100.0", SOURCE)
 
+    def test_stop_precedes_start_during_same_mode_restart(self):
+        self.assertRegex(
+            SOURCE,
+            r"(?s)100,\s*105:\s*//[^\n]*\n"
+            r"\s*IF rTrigEStop\.Q THEN.*?"
+            r"ELSIF rTrigStop\.Q THEN\s*"
+            r"bRestartPending := FALSE;\s*"
+            r"bCmdExecute := uiPrevSentMode <> 0;\s*"
+            r"iStep := 200;.*?"
+            r"ELSIF iStep = 105 THEN\s*bCmdExecute := FALSE;.*?"
+            r"ELSIF bRestartPending THEN",
+        )
+
+    def test_losing_start_cannot_change_motion_scale(self):
+        self.assertRegex(SOURCE, r"IF uiStartMode <> 0 THEN\s+bScaleOk := TRUE;")
+
+    def test_motion_execute_uses_actual_mode_and_scan_history(self):
+        for block, mode in (("fbMoveContAbs", 1), ("fbMoveVel", 2), ("fbPresHdl", 3)):
+            with self.subTest(block=block):
+                self.assertRegex(SOURCE, rf"{block}\([^;]*EXECUTE := uiSentMode = {mode},")
+        self.assertRegex(
+            SOURCE,
+            r"bMoveRising := \(uiSentMode = 1\) AND \(uiPrevSentMode <> 1\);",
+        )
+        self.assertRegex(SOURCE, r"uiPrevSentMode := uiSentMode;\s*END_FUNCTION_BLOCK")
+
     def test_toggle_flow_percent_mode_contract(self):
         # spec 2026-11-18 §4.4
         self.assertIn("bFlowPctMode : BOOL := TRUE", SOURCE)
