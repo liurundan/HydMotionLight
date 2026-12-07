@@ -105,6 +105,7 @@ FUNCTION_BLOCK FB_HydAxis
   VAR CONSTANT
     cAxisFinished : UINT := 6;   // HYD_STATUS_FINISHED
     cAxisFault : UINT := 7;      // HYD_STATUS_FAULT
+    cSoleAxisCommandSource : BOOL := FALSE;   // 仅限已确认单一命令入口的部署
   END_VAR
   VAR
     iStep : INT;
@@ -139,6 +140,13 @@ FUNCTION_BLOCK FB_HydAxis
     bStoppedLatched : BOOL;
     bAxisOK : BOOL;
     bNaturalComplete : BOOL;
+    bMoveCompleteReceipt : BOOL;
+    bStopStarting : BOOL;
+    bStopReturning : BOOL;
+    bStopForPosition : BOOL;
+    bStopSawBusy : BOOL;
+    bStopRefreshTried : BOOL;
+    bMoveBusyBeforeLow : BOOL;
     iDir : SINT;
     iMechBaseClass : SINT := 0;
     rPos : REAL;
@@ -340,7 +348,9 @@ FUNCTION_BLOCK FB_HydAxis
   rTrigDone(CLK := fbMoveContAbs.InEndVelocity);
 
   uiStartMode := 0;
-  IF (iStep = 100) OR (iStep = 105) THEN
+  bStopStarting := FALSE;
+  bStopReturning := FALSE;
+  IF (iStep = 100) OR (iStep = 105) OR (iStep = 200) THEN
       CASE uiActiveMode OF
           1: bFBError := fbMoveContAbs.ERROR; wFBErrorID := fbMoveContAbs.ERRORID;
           2: bFBError := fbMoveVel.ERROR; wFBErrorID := fbMoveVel.ERRORID;
@@ -456,6 +466,7 @@ FUNCTION_BLOCK FB_HydAxis
               iStep := 300;
           ELSIF rTrigStop.Q THEN
               iStep := 200;
+              bStopStarting := TRUE;
           ELSIF rTrigReset.Q AND bAlarm THEN
               iStep := 400;
           ELSIF rTrigStart.Q AND uiMode >= 1 AND uiMode <= 3 THEN
@@ -471,6 +482,7 @@ FUNCTION_BLOCK FB_HydAxis
               bRestartPending := FALSE;
               bCmdExecute := uiPrevSentMode <> 0;
               iStep := 200;
+              bStopStarting := TRUE;
           ELSIF bAlarm THEN
               bRestartPending := FALSE;
               bCmdExecute := FALSE;
@@ -491,17 +503,35 @@ FUNCTION_BLOCK FB_HydAxis
               bCmdExecute := TRUE;
           END_IF;
 
-      200: // 正常停止
-          IF fbStop.ERROR THEN
+      200: // 正常停止：CASE 读上一拍回执，退出时统一调用区才撤销 Execute。
+          IF rTrigEStop.Q THEN
+              bCmdExecute := FALSE;
+              iStep := 300;
+          ELSIF fbStop.ERROR THEN
               bAlarm := TRUE; dwAlarmID := fbStop.ERRORID; iStep := 900;
               bCmdExecute := FALSE;
-          ELSIF fbStop.DONE THEN
-              IF bAlarm THEN
-                  iStep := 900;
+          ELSIF bAlarm OR (fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault)) THEN
+              bAlarm := TRUE; iStep := 900;
+              bCmdExecute := FALSE;
+          ELSIF fbStop.Done AND fbHYD_ReadStatus.Valid THEN
+              IF bStopForPosition AND bZeroEndOwned AND NOT bStopSawBusy
+                  AND NOT bStoppedLatched AND (iAxisState = cAxisFinished)
+                  AND (uiPrevSentMode = 1) AND NOT bStopRefreshTried THEN
+                  // Stop 首拍已 Done，允许仍为高的原 Move 再读一次自己的完成记录。
+                  bStopRefreshTried := TRUE;
               ELSE
+                  IF bStopForPosition AND (iAxisState = cAxisFinished) AND
+                      (bStopSawBusy OR (cSoleAxisCommandSource AND bZeroEndOwned
+                       AND (uiPrevSentMode = 0) AND bMoveBusyBeforeLow)) THEN
+                      bStoppedLatched := TRUE;
+                  END_IF;
+                  bPositionOwned := FALSE;
+                  bZeroEndOwned := FALSE;
+                  bStopForPosition := FALSE;
+                  bStopReturning := TRUE;
+                  bCmdExecute := FALSE;
                   iStep := 10;
               END_IF;
-              bCmdExecute := FALSE;
           END_IF;
 
       300: // 急停
@@ -603,6 +633,11 @@ FUNCTION_BLOCK FB_HydAxis
   END_IF;
   bMoveRising := (uiSentMode = 1) AND (uiPrevSentMode <> 1);
 
+  IF (uiPrevSentMode = 1) AND (uiSentMode = 0) THEN
+      // 低拍清除定位块的执行编号，保存低拍前是否仍在执行原段。
+      bMoveBusyBeforeLow := fbMoveContAbs.Busy AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+  END_IF;
+
   fbMoveContAbs(
       AXISID := siAxisId,
       EXECUTE := uiSentMode = 1,
@@ -651,7 +686,16 @@ FUNCTION_BLOCK FB_HydAxis
   END_IF;
 
   IF iStep = 200 THEN
+      IF bStopStarting THEN
+          // Move 先于本次 Stop 轮询，已丢失的归属不能转给 Stop。
+          bStopForPosition := bPositionOwned AND NOT bStoppedLatched
+              AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+          bStopRefreshTried := FALSE;
+      END_IF;
       fbStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := UINT_TO_REAL(uiDec));
+      IF bStopStarting THEN
+          bStopSawBusy := fbStop.Busy;
+      END_IF;
   ELSE
       fbStop(AXISID := siAxisId, EXECUTE := FALSE, DECELERATION := UINT_TO_REAL(uiDec));
   END_IF;
@@ -682,25 +726,34 @@ FUNCTION_BLOCK FB_HydAxis
   fbHYD_ReadStatus(  AXISID := siAxisId,  ENABLE := TRUE, STATE => iAxisState, PRESSUREREFERENCE=>rPressureRef, FLOWREFERENCE=>rFlowRef, VELOCITYREFERENCE=>rVeloctityRef );
   bPressureLimited := fbHYD_ReadStatus.VALID AND fbHYD_ReadStatus.PRESSURELIMITACTIVE AND (iStep = 100 OR iStep = 105);
 
+  // 如果退出 200 的本拍读到故障，不允许在空闲步接受下一条命令。
+  IF bStopReturning AND fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault) THEN
+      bAlarm := TRUE;
+      iStep := 900;
+  END_IF;
   stHydAxisRef.iStep := iStep;
 
   //--- 4. 状态输出汇总 ---
   bAxisOK := fbHYD_ReadStatus.Valid AND (iAxisState <> cAxisFault) AND NOT bAlarm;
-  // 清除故障、复位或其它命令接管前留下的位置段结果。
+  bMoveCompleteReceipt := (uiSentMode = 1) AND fbMoveContAbs.PositionReached AND fbMoveContAbs.InEndVelocity
+      AND NOT fbMoveContAbs.Busy AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+  // 有效状态与已完成回执矛盾时，轴已有其它命令，之后的 FINISHED 不能恢复本段。
   IF bAlarm OR (fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault))
       OR (iStep <> 10 AND iStep <> 100 AND iStep <> 105 AND iStep <> 200)
       OR fbMoveContAbs.Error OR fbMoveVel.Error OR fbPresHdl.Error OR fbStop.Error
-      OR ((iStep <> 200) AND fbMoveContAbs.CommandAborted)
-      OR (bStoppedLatched AND bAxisOK AND (iAxisState <> cAxisFinished)) THEN
+      OR (((iStep <> 200) OR bStopStarting OR NOT bStopSawBusy) AND fbMoveContAbs.CommandAborted)
+      OR (bStoppedLatched AND bStopStarting AND bStopSawBusy)
+      OR ((bStoppedLatched OR bMoveCompleteReceipt) AND bAxisOK AND (iAxisState <> cAxisFinished)) THEN
+      bStopForPosition := FALSE;
       bPositionOwned := FALSE;
       bZeroEndOwned := FALSE;
       bStoppedLatched := FALSE;
   END_IF;
 
   // 到位和终速到达可先置位，定位块释放 Busy 后才确认本次自然完成。
-  bNaturalComplete := bAxisOK AND bPositionOwned AND bZeroEndOwned AND NOT bStoppedLatched
-      AND (uiSentMode = 1) AND fbMoveContAbs.PositionReached AND fbMoveContAbs.InEndVelocity
-      AND NOT fbMoveContAbs.Busy AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+  bNaturalComplete := bAxisOK AND (iAxisState = cAxisFinished) AND bPositionOwned AND bZeroEndOwned
+      AND NOT bStoppedLatched AND bMoveCompleteReceipt
+      AND ((iStep <> 200) OR (bStopForPosition AND NOT bStopSawBusy));
   IF bNaturalComplete THEN
       bStoppedLatched := TRUE;
   END_IF;
