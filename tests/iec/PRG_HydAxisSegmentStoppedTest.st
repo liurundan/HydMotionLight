@@ -12,7 +12,7 @@
    13 Stop takes over zero-end Move     14 velocity Stop
    15 pressure Stop                     16 immediate Done with axis fault
    17 residual velocity timeout         18 EStop + Stop, alarm reset
-   19 Move aborted before Stop          20 low-scan immediate Done, both source policies
+   19 Move aborted before Stop          20 low-scan immediate Done for the original Move
    21 Start during Stop and Done exit   22 invalid status during Stop confirmation
    23 immediate Done without evidence   24 independent command preemption
    25 Move error with completion bits   26 first idle Stop
@@ -22,6 +22,10 @@
    32 stale Move receipt and RUNNING    33 emergency on Stop.Done consumption
    34 fresh FAULT on Stop exit          35 repeated Stop after natural completion
    36 terminal Move evidence gates in a valid FINISHED state
+   37 unrelated Move finishes in gap    38 an independent Move steals Busy Stop
+   39 an independent Stop finishes between two Busy Stop polls
+   40 unrelated FINISHED after natural  41 unrelated FINISHED before Stop.Done consumption
+   42 new Move during Stop pre-scan     43 repeat Stop after owned Busy/Done
 *)
 PROGRAM PRG_HydAxisSegmentStoppedTest
 VAR_EXTERNAL
@@ -29,7 +33,6 @@ VAR_EXTERNAL
     testScan : INT;
     testFailure : INT;
     testFinished : BOOL;
-    soleAxisSource : BOOL;
     posStarts : UINT;
     velStarts : UINT;
     presStarts : UINT;
@@ -51,6 +54,9 @@ VAR_EXTERNAL
     statusError : BOOL;
     statusState : UINT;
     statusVelocityRef : REAL;
+    axisCommandID : UDINT;
+    axisCommandKind : INT;
+    commandDuringStopScan : UDINT;
 END_VAR
 VAR
     dut : FB_HydAxis;
@@ -64,6 +70,12 @@ VAR
     expectedStopped, stopOwnsPosition : BOOL;
     checkReached, checkAlarm : BOOL;
     checkMoveLevel, expectedMoveLevel : BOOL;
+    checkStopPins, expectedStopAborted, expectedStopBusy, expectedStopDone : BOOL;
+    expectedStopGuard, expectedStopID : UDINT;
+    checkStatusTicket : BOOL;
+    expectedStatusID : UDINT;
+    expectedStatusKind : INT;
+    checkIdleOutputs : BOOL;
 END_VAR
 
 IF testFinished OR (testFailure <> 0) THEN RETURN; END_IF;
@@ -94,10 +106,20 @@ checkReached := FALSE;
 checkAlarm := FALSE;
 checkMoveLevel := FALSE;
 expectedMoveLevel := FALSE;
+checkStopPins := FALSE;
+expectedStopGuard := UDINT#0;
+expectedStopID := UDINT#0;
+expectedStopAborted := FALSE;
+expectedStopBusy := FALSE;
+expectedStopDone := FALSE;
+checkStatusTicket := FALSE;
+expectedStatusID := UDINT#0;
+expectedStatusKind := 0;
+checkIdleOutputs := FALSE;
 
 CASE phase OF
     0: (* initialization, with all edge inputs low *)
-        IF (testScenario < 1) OR (testScenario > 36) THEN testFailure := 1; END_IF;
+        IF (testScenario < 1) OR (testScenario > 43) THEN testFailure := 1; END_IF;
         axisRef.rMaxSpeed := 100.0;
         axisRef.rCylinderExtendArea := 1000.0;
         axisRef.rCylinderRetractArea := 1000.0;
@@ -124,10 +146,12 @@ CASE phase OF
             statusState := 0;
             expectedStep := 200;
             nextPhase := 55;
+            checkStopPins := TRUE;
+            expectedStopDone := TRUE;
         ELSE
             startPulse := TRUE;
             CASE testScenario OF
-                4,5,6,12,13,16,18,19,20,24,25,27,28,32,35,36: endSpeed := 0;
+                4,5,6,12,13,16,18,19,20,24,25,27,28,32,35,36,37,40,42: endSpeed := 0;
                 14: mode := 2;
                 15: mode := 3;
             END_CASE;
@@ -140,7 +164,7 @@ CASE phase OF
 
     11: (* old segment remains busy. Preload the next request without a start. *)
         CASE testScenario OF
-            1,7,8,13,14,15,17,19,21,22,33,34: nextPhase := 30;
+            1,7,8,13,14,15,17,19,21,22,33,34,38,39,41,43: nextPhase := 30;
             2,3:
                 axisRef.rActPosition := 100.0;
                 endSpeed := 0;
@@ -148,10 +172,10 @@ CASE phase OF
                 moveEnd := TRUE;
                 checkReached := TRUE;
                 IF testScenario = 2 THEN nextPhase := 30; ELSE nextPhase := 40; END_IF;
-            4,5,6,18,28,35:
+            4,5,6,18,28,35,40:
                 endSpeed := 100;
                 nextPhase := 20;
-            9,10,20,29,30,31: nextPhase := 40;
+            9,10,20,29,30,31,37,42: nextPhase := 40;
             12,16,23,27: nextPhase := 50;
             24: nextPhase := 70;
             25: nextPhase := 75;
@@ -178,6 +202,7 @@ CASE phase OF
         statusVelocityRef := 0.0;
         statusValid := phase <> 24;
         expectedStopped := statusValid;
+        IF testScenario = 40 THEN nextPhase := 106; END_IF;
         IF phase = 25 THEN
             CASE testScenario OF
                 4,28: nextPhase := 40;
@@ -203,9 +228,25 @@ CASE phase OF
         stopBusy := TRUE;
         startPulse := (testScenario = 7) OR (testScenario = 8);
         IF testScenario = 8 THEN mode := 2; END_IF;
-        IF testScenario = 19 THEN moveBusy := FALSE; moveAborted := TRUE; END_IF;
         expectedStep := 200;
         stopOwnsPosition := (testScenario <> 14) AND (testScenario <> 15) AND (testScenario <> 19);
+        checkStopPins := TRUE;
+        expectedStopBusy := TRUE;
+        expectedStopID := UDINT#2001;
+        IF (testScenario <> 14) AND (testScenario <> 15) THEN
+            expectedStopGuard := UDINT#1001;
+        END_IF;
+        IF testScenario = 19 THEN
+            (* Move already reports preemption before Stop's rising edge. *)
+            axisCommandID := UDINT#9001;
+            axisCommandKind := 2;
+            moveBusy := FALSE;
+            moveAborted := TRUE;
+            expectedStopAborted := TRUE;
+            expectedStopBusy := FALSE;
+            expectedStopID := UDINT#0;
+            nextPhase := 104;
+        END_IF;
 
     31: (* Takeover receipt one scan later, before Stop.Done. Residual speed
            1.5 mm/s still blocks Stop with a zero velocity reference. *)
@@ -228,6 +269,27 @@ CASE phase OF
         statusValid := testScenario <> 22;
         expectedStep := 200;
         IF testScenario = 22 THEN nextPhase := 45; END_IF;
+        IF (testScenario = 38) OR (testScenario = 39) THEN
+            (* The old Stop was Busy at the preceding poll. A new owner
+               arrives before this poll and can even finish in that gap. *)
+            axisCommandID := UDINT#9001;
+            axisCommandKind := 2;
+            IF testScenario = 38 THEN
+                statusState := 2;
+                stopDone := FALSE;
+                stopBusy := TRUE;
+            ELSE
+                axisCommandKind := 5;
+            END_IF;
+            checkStopPins := TRUE;
+            expectedStopGuard := UDINT#1001;
+            expectedStopID := UDINT#2001;
+            expectedStopAborted := TRUE;
+            checkStatusTicket := TRUE;
+            expectedStatusID := UDINT#9001;
+            expectedStatusKind := axisCommandKind;
+            nextPhase := 104;
+        END_IF;
 
     33: (* Consume Done and ignore a coincident Start. *)
         checkMoveLevel := TRUE;
@@ -248,6 +310,16 @@ CASE phase OF
                 expectedStopped := FALSE;
                 expectedStep := 900;
                 nextPhase := 97;
+            41: (* CASE consumes the old Done; ReadStatus sees another
+                   finished Stop since the preceding poll. *)
+                axisCommandID := UDINT#9001;
+                axisCommandKind := 5;
+                checkStatusTicket := TRUE;
+                expectedStatusID := UDINT#9001;
+                expectedStatusKind := 5;
+                expectedStopped := FALSE;
+                checkIdleOutputs := TRUE;
+                nextPhase := 105;
         END_CASE;
 
     34,35: (* No cancelled or prematurely issued start may be replayed. *)
@@ -255,6 +327,7 @@ CASE phase OF
         statusState := 6;
         expectedStep := 10;
         expectedStopped := stopOwnsPosition;
+        IF testScenario = 43 THEN nextPhase := 95; END_IF;
 
     36: (* A new external edge is now eligible. Count at the actual adapter. *)
         mode := 1;
@@ -287,34 +360,71 @@ CASE phase OF
             fixtureMaxVelocity := 80.0;
         END_IF;
         IF testScenario = 4 THEN statusState := 6; END_IF;
+        IF testScenario = 37 THEN
+            (* The independent position command finishes while Execute is
+               low, before the normal Stop edge. Kind alone cannot qualify it. *)
+            axisCommandID := UDINT#9001;
+            axisCommandKind := 2;
+            statusState := 6;
+        END_IF;
         IF testScenario = 9 THEN
             stopPulse := TRUE;
             stopBusy := TRUE;
             expectedStep := 200;
             stopOwnsPosition := TRUE;
             nextPhase := 31;
+            checkStopPins := TRUE;
+            expectedStopGuard := UDINT#1001;
+            expectedStopID := UDINT#2001;
+            expectedStopBusy := TRUE;
         END_IF;
 
     42: (* The scan where a new Move Execute would rise. *)
         checkMoveLevel := TRUE;
-        expectedMoveLevel := (testScenario <> 10) AND (testScenario <> 20);
+        expectedMoveLevel := (testScenario <> 10) AND (testScenario <> 20)
+            AND (testScenario <> 37) AND (testScenario <> 42);
         (* On the actual restart edge the drive receives zero end velocity;
            the value on the earlier external Start scan was nonzero. *)
         IF testScenario = 4 THEN endSpeed := 0; END_IF;
         IF testScenario = 31 THEN fixtureMaxVelocity := 40.0; END_IF;
         CASE testScenario OF
-            10,20:
+            10,20,37,42:
                 stopPulse := TRUE;
                 expectedStep := 200;
+                checkStopPins := TRUE;
+                expectedStopGuard := UDINT#1001;
+                checkStatusTicket := TRUE;
                 IF testScenario = 10 THEN
                     stopBusy := TRUE;
                     stopOwnsPosition := TRUE;
                     nextPhase := 31;
-                ELSE
+                    expectedStopID := UDINT#2001;
+                    expectedStopBusy := TRUE;
+                    expectedStatusID := UDINT#2001;
+                    expectedStatusKind := 5;
+                ELSIF testScenario = 20 THEN
                     stopDone := TRUE;
                     statusState := 6;
-                    stopOwnsPosition := soleAxisSource;
+                    stopOwnsPosition := TRUE;
                     nextPhase := 33;
+                    expectedStopDone := TRUE;
+                    expectedStatusID := UDINT#1001;
+                    expectedStatusKind := 2;
+                ELSE
+                    expectedStopAborted := TRUE;
+                    expectedStatusID := UDINT#9001;
+                    expectedStatusKind := 2;
+                    nextPhase := 104;
+                    IF testScenario = 37 THEN
+                        stopDone := TRUE;
+                        statusState := 6;
+                    ELSE
+                        (* ReadStatus still held the original owner when the
+                           Stop request began. The pre-scan admits a new
+                           running Move before the guard is evaluated. *)
+                        commandDuringStopScan := UDINT#9001;
+                        stopBusy := TRUE;
+                    END_IF;
                 END_IF;
             29: (* The fresh cross-mode edge wins over the pending position reissue. *)
                 startPulse := TRUE;
@@ -415,6 +525,8 @@ CASE phase OF
         nextPhase := 82;
 
     70: (* A separate command source aborts this Move. *)
+        axisCommandID := UDINT#9001;
+        axisCommandKind := 2;
         moveBusy := FALSE;
         moveAborted := TRUE;
     71:
@@ -461,6 +573,8 @@ CASE phase OF
 
     91,92: (* Move retained an earlier terminal record, but the fresh axis
               status shows a different command running when we first read it. *)
+        axisCommandID := UDINT#9001;
+        axisCommandKind := 2;
         movePos := TRUE;
         moveEnd := TRUE;
         moveBusy := FALSE;
@@ -477,12 +591,18 @@ CASE phase OF
         movePos := TRUE;
         moveEnd := TRUE;
         expectedStep := 200;
+        checkStopPins := TRUE;
+        expectedStopDone := TRUE;
+        expectedStopGuard := UDINT#1001;
+        IF testScenario = 43 THEN expectedStopGuard := UDINT#2001; END_IF;
 
     96,99:
         statusState := 6;
         expectedStep := 10;
         expectedStopped := TRUE;
-        IF phase = 96 THEN
+        IF testScenario = 43 THEN
+            nextPhase := 999;
+        ELSIF phase = 96 THEN
             nextPhase := 98;
         ELSE
             stopOwnsPosition := TRUE;
@@ -506,6 +626,33 @@ CASE phase OF
         expectedStep := 900;
         checkAlarm := TRUE;
         nextPhase := 82;
+
+    104: (* Aborted Stop releases its Execute and returns to idle. *)
+        expectedStep := 10;
+        checkIdleOutputs := TRUE;
+        checkStatusTicket := TRUE;
+        expectedStatusID := UDINT#9001;
+        expectedStatusKind := 2;
+        IF testScenario = 39 THEN expectedStatusKind := 5; END_IF;
+        IF (testScenario = 37) OR (testScenario = 39) THEN statusState := 6; END_IF;
+
+    105: (* A later external FINISHED cannot revive either ownership claim. *)
+        statusState := 6;
+        expectedStep := 10;
+        checkIdleOutputs := TRUE;
+        nextPhase := 999;
+
+    106,107: (* A terminal Move reply can outlive its role as axis owner. *)
+        axisCommandID := UDINT#9001;
+        axisCommandKind := 2;
+        statusState := 6;
+        moveBusy := FALSE;
+        movePos := TRUE;
+        moveEnd := TRUE;
+        checkStatusTicket := TRUE;
+        expectedStatusID := UDINT#9001;
+        expectedStatusKind := 2;
+        IF phase = 107 THEN nextPhase := 999; END_IF;
 
 ELSE
     testFailure := 2;
@@ -546,6 +693,8 @@ IF testFailure = 0 THEN
             OR ((phase = 42) AND ((ABS(actualPumpFlowPercent - 50.0) > 0.001)
             OR (ABS(actualEndVelocity - 16.0) > 0.001)))) THEN
         testFailure := 11;
+    ELSIF checkIdleOutputs AND (dut.bBusy OR dut.bDone OR dut.bAlarm) THEN
+        testFailure := 12;
     END_IF;
 END_IF;
 IF testFailure = 0 THEN

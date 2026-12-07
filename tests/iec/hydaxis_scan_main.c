@@ -1,3 +1,4 @@
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -14,21 +15,61 @@ __DECLARE_GLOBAL_PROTOTYPE(INT, TESTSCENARIO)
 __DECLARE_GLOBAL_PROTOTYPE(INT, TESTSCAN)
 __DECLARE_GLOBAL_PROTOTYPE(INT, TESTFAILURE)
 __DECLARE_GLOBAL_PROTOTYPE(BOOL, TESTFINISHED)
-__DECLARE_GLOBAL_PROTOTYPE(BOOL, SOLEAXISSOURCE)
 __DECLARE_GLOBAL_PROTOTYPE(UINT, POSSTARTS)
 __DECLARE_GLOBAL_PROTOTYPE(UINT, VELSTARTS)
 __DECLARE_GLOBAL_PROTOTYPE(UINT, PRESSTARTS)
+
+static void check_command_pins(const PRG_HYDAXISSEGMENTSTOPPEDTEST *program)
+{
+    const FB_HYDAXIS *dut = &program->DUT;
+
+    if (__GET_VAR(program->CHECKSTOPPINS)) {
+        const uint32_t guard = __GET_VAR(dut->FBSTOP.EXPECTEDCOMMANDID);
+        const uint32_t id = __GET_VAR(dut->FBSTOP.COMMANDID);
+        const int busy = __GET_VAR(dut->FBSTOP.BUSY);
+        const int done = __GET_VAR(dut->FBSTOP.DONE);
+        const int aborted = __GET_VAR(dut->FBSTOP.COMMANDABORTED);
+        const int error = __GET_VAR(dut->FBSTOP.ERROR);
+
+        if (!__GET_VAR(dut->FBSTOP.EXECUTE) || error ||
+            guard != __GET_VAR(program->EXPECTEDSTOPGUARD) ||
+            id != __GET_VAR(program->EXPECTEDSTOPID) ||
+            busy != __GET_VAR(program->EXPECTEDSTOPBUSY) ||
+            done != __GET_VAR(program->EXPECTEDSTOPDONE) ||
+            aborted != __GET_VAR(program->EXPECTEDSTOPABORTED)) {
+            fprintf(stderr, "Stop pins: Execute=%d ExpectedCommandID=%" PRIu32
+                    " CommandID=%" PRIu32 " Busy=%d Done=%d CommandAborted=%d Error=%d\n",
+                    __GET_VAR(dut->FBSTOP.EXECUTE), guard, id, busy, done, aborted, error);
+            *__GET_GLOBAL_TESTFAILURE() = 102;
+            return;
+        }
+    }
+
+    if (__GET_VAR(program->CHECKSTATUSTICKET)) {
+        const uint32_t id = __GET_VAR(dut->FBHYD_READSTATUS.COMMANDID);
+        const int kind = __GET_VAR(dut->FBHYD_READSTATUS.COMMANDKIND);
+
+        if (!__GET_VAR(dut->FBHYD_READSTATUS.VALID) ||
+            id != __GET_VAR(program->EXPECTEDSTATUSID) ||
+            kind != __GET_VAR(program->EXPECTEDSTATUSKIND)) {
+            fprintf(stderr, "ReadStatus pins: Valid=%d CommandID=%" PRIu32 " CommandKind=%d\n",
+                    __GET_VAR(dut->FBHYD_READSTATUS.VALID), id, kind);
+            *__GET_GLOBAL_TESTFAILURE() = 103;
+        }
+    }
+}
 
 static void trace_scan(int step_before)
 {
     const PRG_HYDAXISSEGMENTSTOPPEDTEST *program = &SCANRESOURCE__SCANTEST;
     const FB_HYDAXIS *dut = &program->DUT;
 
-    printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
+    printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,"
            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
            "%d,%d,%d,%d,%d,%d,%.9g,%.9g,%.9g,%.9g,"
+           "%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%d,%" PRIu32 ",%d,"
            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
-           *__GET_GLOBAL_SOLEAXISSOURCE(), *__GET_GLOBAL_TESTSCENARIO(),
+           *__GET_GLOBAL_TESTSCENARIO(),
            *__GET_GLOBAL_TESTSCAN(), step_before, __GET_VAR(program->AXISREF, .ISTEP),
            __GET_VAR(dut->BSTART), __GET_VAR(dut->BSTOP), __GET_VAR(dut->BESTOP),
            __GET_VAR(dut->BRESET), __GET_VAR(dut->UIMODE),
@@ -44,6 +85,9 @@ static void trace_scan(int step_before)
            __GET_VAR(dut->FBHYD_READSTATUS.VELOCITYREFERENCE),
            __GET_VAR(dut->FBMOVECONTABS.ENDVELOCITY),
            __GET_VAR(dut->FBMOVECONTABS.PUMPFLOWPERCENT),
+           __GET_VAR(dut->FBMOVECONTABS.COMMANDID), __GET_VAR(dut->FBSTOP.EXPECTEDCOMMANDID),
+           __GET_VAR(dut->FBSTOP.COMMANDID), __GET_VAR(dut->FBSTOP.COMMANDABORTED),
+           __GET_VAR(dut->FBHYD_READSTATUS.COMMANDID), __GET_VAR(dut->FBHYD_READSTATUS.COMMANDKIND),
            __GET_VAR(dut->BSEGMENTSTOPPED), __GET_VAR(dut->BBUSY), __GET_VAR(dut->BDONE),
            __GET_VAR(dut->BPOSITIONREACHED), __GET_VAR(dut->BALARM),
            *__GET_GLOBAL_POSSTARTS(), *__GET_GLOBAL_VELSTARTS(), *__GET_GLOBAL_PRESSTARTS(),
@@ -53,7 +97,7 @@ static void trace_scan(int step_before)
 int main(int argc, char **argv)
 {
     enum { max_scans = 100 };
-    if (argc != 3) {
+    if (argc != 2) {
         return EXIT_FAILURE;
     }
 
@@ -61,12 +105,12 @@ int main(int argc, char **argv)
     const PRG_HYDAXISSEGMENTSTOPPEDTEST *program = &SCANRESOURCE__SCANTEST;
     config_init__();
     *__GET_GLOBAL_TESTSCENARIO() = scenario;
-    *__GET_GLOBAL_SOLEAXISSOURCE() = atoi(argv[2]) != 0;
-    puts("sole_axis_source,scenario,scan,step_before,step_after,start,stop,estop,reset,mode,"
+    puts("scenario,scan,step_before,step_after,start,stop,estop,reset,mode,"
          "position_execute,velocity_execute,pressure_execute,stop_execute,estop_execute,"
          "move_busy,move_position_reached,move_in_end_velocity,move_aborted,move_error,"
          "stop_busy,stop_done,stop_error,status_valid,status_error,status_state,"
          "actual_velocity,velocity_reference,move_end_velocity,pump_flow_percent,"
+         "move_command_id,stop_expected_command_id,stop_command_id,stop_aborted,status_command_id,status_command_kind,"
          "segment_stopped,busy,done,position_reached,alarm,"
          "position_starts,velocity_starts,pressure_starts,failure,finished");
 
@@ -74,7 +118,11 @@ int main(int argc, char **argv)
         const int step_before = __GET_VAR(program->AXISREF, .ISTEP);
         __CURRENT_TIME.tv_nsec = tick * 1000000;
         config_run__(tick);
-        if ((scenario == 18 || scenario == 33) && *__GET_GLOBAL_TESTFAILURE() == 0) {
+        if (*__GET_GLOBAL_TESTFAILURE() == 0) {
+            check_command_pins(program);
+        }
+        if ((scenario == 18 || scenario == 33 || __GET_VAR(program->CHECKIDLEOUTPUTS)) &&
+            *__GET_GLOBAL_TESTFAILURE() == 0) {
             const int step_after = __GET_VAR(program->AXISREF, .ISTEP);
             const int stop_execute = __GET_VAR(program->DUT.FBSTOP.EXECUTE);
             const int estop_execute = __GET_VAR(program->DUT.FBESTOP.EXECUTE);

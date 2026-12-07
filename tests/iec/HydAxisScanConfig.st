@@ -12,6 +12,10 @@ VAR_GLOBAL
     statusError : BOOL;
     statusState : UINT;
     statusVelocityRef : REAL;
+    axisCommandID : UDINT;
+    axisCommandKind : INT;
+    commandDuringStopScan : UDINT;
+    stopAdmissions : UINT;
     posStarts : UINT;
     velStarts : UINT;
     presStarts : UINT;
@@ -21,7 +25,6 @@ VAR_GLOBAL
     actualPumpFlowPercent : REAL;
     actualEndVelocity : REAL;
     fixtureMaxVelocity : REAL;
-    soleAxisSource : BOOL;
     testScenario : INT;
     testScan : INT;
     testFailure : INT;

@@ -13,8 +13,7 @@ import tempfile
 
 FIXTURES = Path(__file__).resolve().parent
 IEC = FIXTURES.parents[1] / "iec"
-SCENARIOS = range(1, 37)
-LOW_SCAN_RACE = 20
+SCENARIOS = range(1, 44)
 
 
 def st_source(path):
@@ -26,7 +25,7 @@ def real_initializers(source):
     return re.sub(r"(\bREAL\s*:=\s*)([0-9]+)(?=;)", r"\1\2.0", source)
 
 
-def matiec_axis(source, sole_source):
+def matiec_axis(source):
     # The source dialect permits a final END_IF without its statement terminator.
     source = re.sub(r"(?m)^(\s*END_IF)[ \t]*$(?=\nEND_FUNCTION\b)", r"\1;", source)
     methods = r"Set(?:VelocityToFlowGain|PidType|Parameter|CylinderConfig|ToggleMechanism|PumpConfig)"
@@ -52,15 +51,6 @@ def matiec_axis(source, sole_source):
     source = source.replace("LIMIT(5, rFlowPercent, 100)", "LIMIT(5.0, rFlowPercent, 100.0)")
     source = source.replace("ACT_FLOW := 0,", "ACT_FLOW := 0.0,")
     source = re.sub(r"\bdwAlarmID := (wFBErrorID|fb\w+\.ERRORID);", r"dwAlarmID := WORD_TO_DWORD(\1);", source)
-    if sole_source:
-        # Compile the deployment-specific variant from the same FB source.
-        source, declarations = re.subn(
-            r"(?im)(\bcSoleAxisCommandSource\s*:\s*BOOL\s*:=\s*)(?:FALSE|TRUE)(\s*;)",
-            r"\g<1>TRUE\2",
-            source,
-        )
-        if declarations != 1:
-            raise ValueError("Expected exactly one cSoleAxisCommandSource declaration")
     return source
 
 
@@ -82,14 +72,14 @@ def compiler_library(iec2c, supplied):
     raise ValueError("Set --matiec-lib to the directory containing ieclib.txt and C/iec_std_lib.h")
 
 
-def build_scan(directory, args, iec2c, lib, sole_source):
+def build_scan(directory, args, iec2c, lib):
     source = directory / "scan.st"
     source.write_text(
         "\n".join(
             (
                 real_initializers(st_source(IEC / "ST_HydAxisRef.st")),
                 st_source(FIXTURES / "HydAxisScanStubs.st"),
-                matiec_axis(st_source(args.axis_source), sole_source),
+                matiec_axis(st_source(args.axis_source)),
                 st_source(FIXTURES / "PRG_HydAxisSegmentStoppedTest.st"),
                 st_source(FIXTURES / "HydAxisScanConfig.st"),
             )
@@ -111,9 +101,9 @@ def build_scan(directory, args, iec2c, lib, sole_source):
     return executable
 
 
-def run_scan(executable, scenario, sole_source, traces):
+def run_scan(executable, scenario, traces):
     result = subprocess.run(
-        [str(executable), str(scenario), str(int(sole_source))],
+        [str(executable), str(scenario)],
         capture_output=True,
         text=True,
         timeout=10,
@@ -124,7 +114,7 @@ def run_scan(executable, scenario, sole_source, traces):
         print("\n".join(lines), file=sys.stderr)
         print(result.stderr, end="", file=sys.stderr)
     else:
-        print(f"Scenario {scenario} passed ({len(lines) - 1} scans, sole axis source={int(sole_source)})")
+        print(f"Scenario {scenario} passed ({len(lines) - 1} scans)")
     return result.returncode == 0
 
 
@@ -138,7 +128,6 @@ def main():
     parser.add_argument("--axis-source", type=Path, default=IEC / "FB_HydAxis.st",
                         help="FB source for regression comparisons (default: production ST)")
     parser.add_argument("--scenario", type=int, choices=SCENARIOS, metavar=f"1-{SCENARIOS.stop - 1}")
-    parser.add_argument("--sole-axis-source", action="store_true", help="run the single-source variant")
     parser.add_argument("--trace", type=Path, help="write a CSV of the executed scans")
     args = parser.parse_args()
 
@@ -153,20 +142,12 @@ def main():
         iec2c = str(Path(iec2c).resolve())
         args.cc = str(Path(cc).resolve())
         lib = compiler_library(iec2c, args.matiec_lib)
-        scenarios = SCENARIOS
-        if args.scenario is not None:
-            scenarios = (args.scenario,)
-        elif args.sole_axis_source:
-            scenarios = (LOW_SCAN_RACE,)
-        variants = [(args.sole_axis_source, scenarios)]
-        if args.scenario is None and not args.sole_axis_source:
-            variants.append((True, (LOW_SCAN_RACE,)))
-        for sole_source, scenarios in variants:
-            with tempfile.TemporaryDirectory(prefix="hydaxis-scan-") as directory:
-                executable = build_scan(Path(directory), args, iec2c, lib, sole_source)
-                for scenario in scenarios:
-                    if not run_scan(executable, scenario, sole_source, traces):
-                        return 1
+        scenarios = SCENARIOS if args.scenario is None else (args.scenario,)
+        with tempfile.TemporaryDirectory(prefix="hydaxis-scan-") as directory:
+            executable = build_scan(Path(directory), args, iec2c, lib)
+            for scenario in scenarios:
+                if not run_scan(executable, scenario, traces):
+                    return 1
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
