@@ -36,5 +36,7 @@ STRUCT
   rPressureNotchHz       : REAL := 0; // PI 反馈陷波中心频率 Hz（参数 43），锁模 46；0 = 关闭
   rPressurePushMinBar    : REAL := 0; // 压力推进门槛 bar（参数 44），锁模 60 = 模保后才推进；0 = 关闭
   rPressureMotionMinVel  : REAL := 0; // 压力段运动流量前馈阈值 mm/s（参数 45），锁模 0.5；目标 < 参数 44 时生效；0 = 关闭
+  rPressureReliefSpeedRpm : REAL := 0;
+  rPressureIntegralLimit : REAL := 0;
 END_STRUCT;
 END_TYPE
