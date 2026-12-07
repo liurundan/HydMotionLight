@@ -23,23 +23,26 @@ static void check_command_pins(const PRG_HYDAXISSEGMENTSTOPPEDTEST *program)
 {
     const FB_HYDAXIS *dut = &program->DUT;
 
-    if (__GET_VAR(program->CHECKSTOPPINS)) {
-        const uint32_t guard = __GET_VAR(dut->FBSTOP.EXPECTEDCOMMANDID);
-        const uint32_t id = __GET_VAR(dut->FBSTOP.COMMANDID);
-        const int busy = __GET_VAR(dut->FBSTOP.BUSY);
-        const int done = __GET_VAR(dut->FBSTOP.DONE);
-        const int aborted = __GET_VAR(dut->FBSTOP.COMMANDABORTED);
-        const int error = __GET_VAR(dut->FBSTOP.ERROR);
+    const int emergency = __GET_VAR(program->CHECKEMERGENCYSTOPPINS);
+    if (__GET_VAR(program->CHECKSTOPPINS) || emergency) {
+        const HYD_STOP *stop = emergency ? &dut->FBESTOP : &dut->FBSTOP;
+        const uint32_t guard = __GET_VAR(stop->EXPECTEDCOMMANDID);
+        const uint32_t id = __GET_VAR(stop->COMMANDID);
+        const int busy = __GET_VAR(stop->BUSY);
+        const int done = __GET_VAR(stop->DONE);
+        const int aborted = __GET_VAR(stop->COMMANDABORTED);
+        const int error = __GET_VAR(stop->ERROR);
 
-        if (!__GET_VAR(dut->FBSTOP.EXECUTE) || error ||
+        if (!__GET_VAR(stop->EXECUTE) || error ||
             guard != __GET_VAR(program->EXPECTEDSTOPGUARD) ||
             id != __GET_VAR(program->EXPECTEDSTOPID) ||
             busy != __GET_VAR(program->EXPECTEDSTOPBUSY) ||
             done != __GET_VAR(program->EXPECTEDSTOPDONE) ||
             aborted != __GET_VAR(program->EXPECTEDSTOPABORTED)) {
-            fprintf(stderr, "Stop pins: Execute=%d ExpectedCommandID=%" PRIu32
+            fprintf(stderr, "%s pins: Execute=%d ExpectedCommandID=%" PRIu32
                     " CommandID=%" PRIu32 " Busy=%d Done=%d CommandAborted=%d Error=%d\n",
-                    __GET_VAR(dut->FBSTOP.EXECUTE), guard, id, busy, done, aborted, error);
+                    emergency ? "EStop" : "Stop", __GET_VAR(stop->EXECUTE),
+                    guard, id, busy, done, aborted, error);
             *__GET_GLOBAL_TESTFAILURE() = 102;
             return;
         }
@@ -68,6 +71,7 @@ static void trace_scan(int step_before)
            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
            "%d,%d,%d,%d,%d,%d,%.9g,%.9g,%.9g,%.9g,"
            "%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%d,%" PRIu32 ",%d,"
+           "%" PRIu32 ",%" PRIu32 ",%d,%d,%d,"
            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
            *__GET_GLOBAL_TESTSCENARIO(),
            *__GET_GLOBAL_TESTSCAN(), step_before, __GET_VAR(program->AXISREF, .ISTEP),
@@ -88,6 +92,8 @@ static void trace_scan(int step_before)
            __GET_VAR(dut->FBMOVECONTABS.COMMANDID), __GET_VAR(dut->FBSTOP.EXPECTEDCOMMANDID),
            __GET_VAR(dut->FBSTOP.COMMANDID), __GET_VAR(dut->FBSTOP.COMMANDABORTED),
            __GET_VAR(dut->FBHYD_READSTATUS.COMMANDID), __GET_VAR(dut->FBHYD_READSTATUS.COMMANDKIND),
+           __GET_VAR(dut->FBESTOP.EXPECTEDCOMMANDID), __GET_VAR(dut->FBESTOP.COMMANDID),
+           __GET_VAR(dut->FBESTOP.BUSY), __GET_VAR(dut->FBESTOP.DONE), __GET_VAR(dut->FBESTOP.COMMANDABORTED),
            __GET_VAR(dut->BSEGMENTSTOPPED), __GET_VAR(dut->BBUSY), __GET_VAR(dut->BDONE),
            __GET_VAR(dut->BPOSITIONREACHED), __GET_VAR(dut->BALARM),
            *__GET_GLOBAL_POSSTARTS(), *__GET_GLOBAL_VELSTARTS(), *__GET_GLOBAL_PRESSTARTS(),
@@ -111,6 +117,7 @@ int main(int argc, char **argv)
          "stop_busy,stop_done,stop_error,status_valid,status_error,status_state,"
          "actual_velocity,velocity_reference,move_end_velocity,pump_flow_percent,"
          "move_command_id,stop_expected_command_id,stop_command_id,stop_aborted,status_command_id,status_command_kind,"
+         "estop_expected_command_id,estop_command_id,estop_busy,estop_done,estop_aborted,"
          "segment_stopped,busy,done,position_reached,alarm,"
          "position_starts,velocity_starts,pressure_starts,failure,finished");
 
@@ -121,7 +128,7 @@ int main(int argc, char **argv)
         if (*__GET_GLOBAL_TESTFAILURE() == 0) {
             check_command_pins(program);
         }
-        if ((scenario == 18 || scenario == 33 || __GET_VAR(program->CHECKIDLEOUTPUTS)) &&
+        if ((scenario == 18 || scenario == 33 || scenario == 44 || __GET_VAR(program->CHECKIDLEOUTPUTS)) &&
             *__GET_GLOBAL_TESTFAILURE() == 0) {
             const int step_after = __GET_VAR(program->AXISREF, .ISTEP);
             const int stop_execute = __GET_VAR(program->DUT.FBSTOP.EXECUTE);

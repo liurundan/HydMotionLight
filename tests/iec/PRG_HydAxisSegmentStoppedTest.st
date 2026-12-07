@@ -26,6 +26,7 @@
    39 an independent Stop finishes between two Busy Stop polls
    40 unrelated FINISHED after natural  41 unrelated FINISHED before Stop.Done consumption
    42 new Move during Stop pre-scan     43 repeat Stop after owned Busy/Done
+   44 external Move preempts pending EStop
 *)
 PROGRAM PRG_HydAxisSegmentStoppedTest
 VAR_EXTERNAL
@@ -71,6 +72,7 @@ VAR
     checkReached, checkAlarm : BOOL;
     checkMoveLevel, expectedMoveLevel : BOOL;
     checkStopPins, expectedStopAborted, expectedStopBusy, expectedStopDone : BOOL;
+    checkEmergencyStopPins, checkEmergencyAlarm : BOOL;
     expectedStopGuard, expectedStopID : UDINT;
     checkStatusTicket : BOOL;
     expectedStatusID : UDINT;
@@ -107,6 +109,8 @@ checkAlarm := FALSE;
 checkMoveLevel := FALSE;
 expectedMoveLevel := FALSE;
 checkStopPins := FALSE;
+checkEmergencyStopPins := FALSE;
+checkEmergencyAlarm := FALSE;
 expectedStopGuard := UDINT#0;
 expectedStopID := UDINT#0;
 expectedStopAborted := FALSE;
@@ -119,7 +123,7 @@ checkIdleOutputs := FALSE;
 
 CASE phase OF
     0: (* initialization, with all edge inputs low *)
-        IF (testScenario < 1) OR (testScenario > 43) THEN testFailure := 1; END_IF;
+        IF (testScenario < 1) OR (testScenario > 44) THEN testFailure := 1; END_IF;
         axisRef.rMaxSpeed := 100.0;
         axisRef.rCylinderExtendArea := 1000.0;
         axisRef.rCylinderRetractArea := 1000.0;
@@ -181,6 +185,7 @@ CASE phase OF
             25: nextPhase := 75;
             32: nextPhase := 91;
             36: nextPhase := 100;
+            44: nextPhase := 108;
         END_CASE;
 
     20: (* Actual velocity meets parameter 36, reference does not. *)
@@ -562,6 +567,10 @@ CASE phase OF
         statusState := 0;
         expectedStep := 10;
         nextPhase := 35;
+        IF testScenario = 44 THEN
+            checkIdleOutputs := TRUE;
+            nextPhase := 999;
+        END_IF;
 
     90: (* Receipt for the new zero-end command accepted in phase 42. *)
         statusState := 6;
@@ -654,6 +663,36 @@ CASE phase OF
         expectedStatusKind := 2;
         IF phase = 107 THEN nextPhase := 999; END_IF;
 
+    108: (* Emergency Stop starts without limiting which owner it can stop. *)
+        emergencyPulse := TRUE;
+        stopBusy := TRUE;
+        expectedStep := 300;
+        checkEmergencyStopPins := TRUE;
+        expectedStopID := UDINT#2001;
+        expectedStopBusy := TRUE;
+
+    109: (* Another source admits a Move while EStop was waiting for Done. *)
+        axisCommandID := UDINT#9001;
+        axisCommandKind := 2;
+        moveBusy := FALSE;
+        moveAborted := TRUE;
+        stopBusy := TRUE;
+        expectedStep := 300;
+        checkEmergencyStopPins := TRUE;
+        expectedStopID := UDINT#2001;
+        expectedStopAborted := TRUE;
+        checkStatusTicket := TRUE;
+        expectedStatusID := UDINT#9001;
+        expectedStatusKind := 2;
+
+    110: (* Consume the emergency abort while the replacement is FINISHED. *)
+        statusState := 6;
+        moveBusy := FALSE;
+        moveAborted := TRUE;
+        expectedStep := 900;
+        checkEmergencyAlarm := TRUE;
+        nextPhase := 82;
+
 ELSE
     testFailure := 2;
 END_CASE;
@@ -695,6 +734,8 @@ IF testFailure = 0 THEN
         testFailure := 11;
     ELSIF checkIdleOutputs AND (dut.bBusy OR dut.bDone OR dut.bAlarm) THEN
         testFailure := 12;
+    ELSIF checkEmergencyAlarm AND (NOT dut.bAlarm OR (dut.dwAlarmID <> DWORD#16#0000FFFF)) THEN
+        testFailure := 13;
     END_IF;
 END_IF;
 IF testFailure = 0 THEN
