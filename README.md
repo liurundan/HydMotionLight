@@ -122,7 +122,7 @@ ctest --test-dir out/build/unixgcc -R '^test_hydro_sim_fb$' --output-on-failure
 > `HYD_ABI_VERSION=4` 更新了核心控制状态及 `HYD_MoveContinuousAbsolute`、`HYD_Stop`、
 > `HYD_ReadStatus` 的 IEC 功能块布局。升级时同步替换静态库和全部头文件，导入同一安装包中的
 > `pousHydMotion.xml`、`iec/ST_HydAxisRef.st`、`iec/FB_HydAxis.st`，重新生成 PLC 代码并全量
-> 重编译应用。旧 XML 生成的封装仍调用兼容入口，沿用原有停车语义。按命令 ID 校验归属的 Stop
+> 重编译应用。ABI 3 XML 生成的封装仍调用兼容入口，沿用原有停车语义。按命令 ID 校验归属的 Stop
 > 依赖同一版本的 XML 和静态库。
 
 **生产版本特点**：

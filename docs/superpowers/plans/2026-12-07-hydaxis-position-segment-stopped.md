@@ -23,7 +23,7 @@ ctest --test-dir out/build/unixgcc --output-on-failure
 python3 tests/iec/run_hydaxis_segment_stopped.py --iec2c "$MATIEC_IEC2C" --matiec-lib "$MATIEC_LIB" --trace out/hydaxis_segment_stopped_scans.csv
 ```
 
-**共享轴归属仍待解决。** 两个反例均用真实 HydroMotionLib 复现。在同模式 Execute 低拍后，外部 Move 在第 29 扫描接管，本地 Stop 停掉外部 Move，封装在第 181 扫描误报本段停稳。在另一轮中，本地 Stop 的编号是 2，外部 Move 接管后它仍保持 Busy。第 53 扫描另一实例发出编号 5 的 Stop，本地封装在第 155 扫描把编号 5 的完成归给了编号 2。现有 C 适配器只核对当前命令种类为 Stop。如果没有后续 Stop，本实例也可能一直等待。单命令源路径已通过验收，多命令源还需补上原位置段及本次 Stop 的命令身份核对。复现记录位于工作树的 `out/verification/hydaxis-segment-stopped/real-core/race-low.csv` 和 `race-busy.csv`。
+**共享轴修订。** 初版在第 29 扫描误停了刚抢占轴的外部 Move，也曾把外部 Stop 5 的完成归给本地 Stop 2。修订版复用 `HYD_ReadStatus.COMMANDID/COMMANDKIND`，用 `HYD_Stop.EXPECTEDCOMMANDID` 核对准入条件，并用本次 Stop 的编号核对完成。真实 ST/C 回归确认第一个场景保留了外部 Move 3，第二个场景在外部 Move 4 接管时结束了本地 Stop 2 的等待，外部 Stop 5 的完成不会发布旧段结果。下文任务 1–4 记录初版实施过程，低拍归属和 Stop 完成的交付契约以[修订规格](../specs/2026-12-07-hydaxis-position-segment-stopped-design.md)为准。
 
 ## 全局约束
 

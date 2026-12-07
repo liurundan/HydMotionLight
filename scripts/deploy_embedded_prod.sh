@@ -241,7 +241,7 @@ HydroMotionLib - 嵌入式生产版本
 - 本库符合 C99 标准，支持多种嵌入式编译器
 - 主要 C 接口见 include/motion_control.h 和 include/motion_interface.h
 - ABI 版本为 $ABI_VERSION，升级时同步替换静态库、头文件和 PLC 接口源码
-- 旧 XML 生成的封装仍调用兼容入口，沿用原有停车语义。按命令 ID 校验归属的 Stop 依赖同一版本的 XML 和静态库
+- ABI 3 XML 生成的封装仍调用兼容入口，沿用原有停车语义。按命令 ID 校验归属的 Stop 依赖同一版本的 XML 和静态库
 
 版本信息:
 - 构建时间: $(date)
