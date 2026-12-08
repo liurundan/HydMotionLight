@@ -27,6 +27,9 @@
    40 unrelated FINISHED after natural  41 unrelated FINISHED before Stop.Done consumption
    42 new Move during Stop pre-scan     43 repeat Stop after owned Busy/Done
    44 external Move preempts pending EStop
+   45 velocity Stop after external preemption
+   46 velocity Done without a FINISHED status
+   47 later Stop clears the service result
 *)
 PROGRAM PRG_HydAxisSegmentStoppedTest
 VAR_EXTERNAL
@@ -48,6 +51,10 @@ VAR_EXTERNAL
     moveEnd : BOOL;
     moveAborted : BOOL;
     moveError : BOOL;
+    velBusy : BOOL;
+    velAborted : BOOL;
+    presBusy : BOOL;
+    presAborted : BOOL;
     stopBusy : BOOL;
     stopDone : BOOL;
     stopError : BOOL;
@@ -93,6 +100,10 @@ movePos := FALSE;
 moveEnd := FALSE;
 moveAborted := FALSE;
 moveError := FALSE;
+velBusy := TRUE;
+velAborted := FALSE;
+presBusy := TRUE;
+presAborted := FALSE;
 stopBusy := FALSE;
 stopDone := FALSE;
 stopError := FALSE;
@@ -123,7 +134,7 @@ checkIdleOutputs := FALSE;
 
 CASE phase OF
     0: (* initialization, with all edge inputs low *)
-        IF (testScenario < 1) OR (testScenario > 44) THEN testFailure := 1; END_IF;
+        IF (testScenario < 1) OR (testScenario > 47) THEN testFailure := 1; END_IF;
         axisRef.rMaxSpeed := 100.0;
         axisRef.rCylinderExtendArea := 1000.0;
         axisRef.rCylinderRetractArea := 1000.0;
@@ -156,7 +167,7 @@ CASE phase OF
             startPulse := TRUE;
             CASE testScenario OF
                 4,5,6,12,13,16,18,19,20,24,25,27,28,32,35,36,37,40,42: endSpeed := 0;
-                14: mode := 2;
+                14,45,46,47: mode := 2;
                 15: mode := 3;
             END_CASE;
             CASE mode OF
@@ -168,7 +179,7 @@ CASE phase OF
 
     11: (* old segment remains busy. Preload the next request without a start. *)
         CASE testScenario OF
-            1,7,8,13,14,15,17,19,21,22,33,34,38,39,41,43: nextPhase := 30;
+            1,7,8,13,14,15,17,19,21,22,33,34,38,39,41,43,45,46,47: nextPhase := 30;
             2,3:
                 axisRef.rActPosition := 100.0;
                 endSpeed := 0;
@@ -234,12 +245,24 @@ CASE phase OF
         startPulse := (testScenario = 7) OR (testScenario = 8);
         IF testScenario = 8 THEN mode := 2; END_IF;
         expectedStep := 200;
-        stopOwnsPosition := (testScenario <> 14) AND (testScenario <> 15) AND (testScenario <> 19);
+        (* Can this Stop still steady the segment this instance started?
+           Position, velocity and pressure segments all count; 19 lost its
+           Move before the edge and 45 was preempted by another command. *)
+        stopOwnsPosition := (testScenario <> 19) AND (testScenario <> 45);
         checkStopPins := TRUE;
         expectedStopBusy := TRUE;
         expectedStopID := UDINT#2001;
-        IF (testScenario <> 14) AND (testScenario <> 15) THEN
+        (* Only position segments carry a command guard; service segments
+           keep the whole-axis Stop. *)
+        IF (testScenario <> 14) AND (testScenario <> 15) AND (testScenario < 45) THEN
             expectedStopGuard := UDINT#1001;
+        END_IF;
+        IF testScenario = 45 THEN
+            (* Another command already owns the axis when this Stop rises. *)
+            velBusy := FALSE;
+            velAborted := TRUE;
+            axisCommandID := UDINT#9001;
+            axisCommandKind := 3;
         END_IF;
         IF testScenario = 19 THEN
             (* Move already reports preemption before Stop's rising edge. *)
@@ -271,6 +294,10 @@ CASE phase OF
         axisRef.rActVelocity := 0.005;
         statusVelocityRef := 0.0;
         statusState := 6;
+        IF testScenario = 46 THEN
+            (* The scan that will consume this Done is not FINISHED. *)
+            statusState := 2;
+        END_IF;
         statusValid := testScenario <> 22;
         expectedStep := 200;
         IF testScenario = 22 THEN nextPhase := 45; END_IF;
@@ -315,6 +342,8 @@ CASE phase OF
                 expectedStopped := FALSE;
                 expectedStep := 900;
                 nextPhase := 97;
+            46: (* Done consumed without a FINISHED axis status. *)
+                expectedStopped := FALSE;
             41: (* CASE consumes the old Done; ReadStatus sees another
                    finished Stop since the preceding poll. *)
                 axisCommandID := UDINT#9001;
@@ -332,7 +361,17 @@ CASE phase OF
         statusState := 6;
         expectedStep := 10;
         expectedStopped := stopOwnsPosition;
+        IF (testScenario = 46) OR (testScenario = 47) THEN expectedStopped := FALSE; END_IF;
         IF testScenario = 43 THEN nextPhase := 95; END_IF;
+        IF testScenario = 47 THEN
+            IF phase = 34 THEN
+                (* Another Stop completes on the axis and takes the ticket. *)
+                axisCommandID := UDINT#9001;
+                axisCommandKind := 5;
+            ELSE
+                nextPhase := 999;
+            END_IF;
+        END_IF;
 
     36: (* A new external edge is now eligible. Count at the actual adapter. *)
         mode := 1;

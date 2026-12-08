@@ -13,7 +13,7 @@ import tempfile
 
 FIXTURES = Path(__file__).resolve().parent
 IEC = FIXTURES.parents[1] / "iec"
-SCENARIOS = range(1, 45)
+SCENARIOS = range(1, 48)
 
 
 def st_source(path):

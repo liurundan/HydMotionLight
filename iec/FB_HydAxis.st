@@ -145,6 +145,7 @@ FUNCTION_BLOCK FB_HydAxis
     bStopStarting : BOOL;
     bStopReturning : BOOL;
     bStopForPosition : BOOL;
+    bStopForService : BOOL;
     udiPositionCommandID : UDINT;
     udiPositionStopID : UDINT;
     udiStopExpectedID : UDINT;
@@ -521,6 +522,7 @@ FUNCTION_BLOCK FB_HydAxis
           ELSIF fbStop.CommandAborted THEN
               bStoppedLatched := FALSE;
               bStopForPosition := FALSE;
+              bStopForService := FALSE;
               bStopReturning := TRUE;
               bCmdExecute := FALSE;
               iStep := 10;
@@ -537,9 +539,15 @@ FUNCTION_BLOCK FB_HydAxis
                            AND (uiPrevSentMode = 0))) THEN
                       bStoppedLatched := TRUE;
                   END_IF;
+                  // 速度/压力段由本次 Stop 停稳：位置段归属为空，但票与轴状态同样成立才锁存。
+                  IF bStopForService AND (iAxisState = cAxisFinished) AND bStopTicketCurrent
+                      AND (fbStop.CommandID = udiPositionStopID) THEN
+                      bStoppedLatched := TRUE;
+                  END_IF;
                   bPositionOwned := FALSE;
                   bZeroEndOwned := FALSE;
                   bStopForPosition := FALSE;
+                  bStopForService := FALSE;
                   bStopReturning := TRUE;
                   bCmdExecute := FALSE;
                   iStep := 10;
@@ -703,6 +711,9 @@ FUNCTION_BLOCK FB_HydAxis
           // Move 先于本次 Stop 轮询，已丢失的归属不能转给 Stop。
           bStopForPosition := bPositionOwned AND NOT bStoppedLatched
               AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+          // Move 先于 Stop 轮询：Busy 说明本实例的速度/压力段仍在轴上，没有被别的命令抢走。
+          bStopForService := ((uiActiveMode = 2) AND fbMoveVel.Busy AND NOT fbMoveVel.Error)
+              OR ((uiActiveMode = 3) AND fbPresHdl.Busy AND NOT fbPresHdl.Error);
           // 抢占可撤销本段完成资格，仍保留最后一次位置段编号，防止迟到的 Stop 停掉其它命令。
           udiStopExpectedID := udiPositionCommandID;
           IF udiPositionStopID <> 0 THEN
@@ -712,7 +723,7 @@ FUNCTION_BLOCK FB_HydAxis
       END_IF;
       fbStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := UINT_TO_REAL(uiDec),
              EXPECTEDCOMMANDID := udiStopExpectedID);
-      IF bStopStarting AND bStopForPosition AND fbStop.Busy THEN
+      IF bStopStarting AND (bStopForPosition OR bStopForService) AND fbStop.Busy THEN
           udiPositionStopID := fbStop.CommandID;
       END_IF;
   ELSE
@@ -773,6 +784,7 @@ FUNCTION_BLOCK FB_HydAxis
       OR ((bPositionOwned OR bStoppedLatched) AND fbHYD_ReadStatus.Valid AND NOT bSegmentTicketCurrent)
       OR ((bStoppedLatched OR bMoveCompleteReceipt) AND bAxisOK AND (iAxisState <> cAxisFinished)) THEN
       bStopForPosition := FALSE;
+      bStopForService := FALSE;
       bPositionOwned := FALSE;
       bZeroEndOwned := FALSE;
       bStoppedLatched := FALSE;

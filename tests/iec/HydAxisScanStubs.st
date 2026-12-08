@@ -88,6 +88,8 @@ END_VAR
 VAR_EXTERNAL
     velStarts : UINT;
     actualVelExecute : BOOL;
+    velBusy : BOOL;
+    velAborted : BOOL;
     axisCommandID : UDINT;
     axisCommandKind : INT;
 END_VAR
@@ -101,7 +103,8 @@ IF Execute AND NOT executePrev THEN
 END_IF;
 executePrev := Execute;
 actualVelExecute := Execute;
-Busy := Execute;
+Busy := Execute AND velBusy;
+CommandAborted := Execute AND velAborted;
 END_FUNCTION_BLOCK
 
 FUNCTION_BLOCK HYD_PressureHandle
@@ -125,6 +128,8 @@ END_VAR
 VAR_EXTERNAL
     presStarts : UINT;
     actualPresExecute : BOOL;
+    presBusy : BOOL;
+    presAborted : BOOL;
     axisCommandID : UDINT;
     axisCommandKind : INT;
 END_VAR
@@ -138,7 +143,8 @@ IF Execute AND NOT executePrev THEN
 END_IF;
 executePrev := Execute;
 actualPresExecute := Execute;
-Busy := Execute;
+Busy := Execute AND presBusy;
+CommandAborted := Execute AND presAborted;
 END_FUNCTION_BLOCK
 
 FUNCTION_BLOCK HYD_Stop

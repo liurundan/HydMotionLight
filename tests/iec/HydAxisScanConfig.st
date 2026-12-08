@@ -5,6 +5,10 @@ VAR_GLOBAL
     moveEnd : BOOL;
     moveAborted : BOOL;
     moveError : BOOL;
+    velBusy : BOOL;
+    velAborted : BOOL;
+    presBusy : BOOL;
+    presAborted : BOOL;
     stopBusy : BOOL;
     stopDone : BOOL;
     stopError : BOOL;
