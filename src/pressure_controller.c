@@ -151,7 +151,8 @@ static HYD_REAL HYD_ResolveTrackedIntegralOutput(const HYD_MotionSegment* segmen
                                                  HYD_REAL feedforwardFlow,
                                                  HYD_REAL proportionalTerm,
                                                  HYD_REAL derivativeTerm,
-                                                 HYD_REAL trackedOutputFlow)
+                                                 HYD_REAL trackedOutputFlow,
+                                                 HYD_BOOL isInitTracking)
 {
     HYD_REAL trackedIntegral;
     HYD_REAL integralLimit;
@@ -162,7 +163,9 @@ static HYD_REAL HYD_ResolveTrackedIntegralOutput(const HYD_MotionSegment* segmen
                     - proportionalTerm - derivativeTerm;
     integralLimit = HYD_ResolveIntegralLimit(segment, input);
 
-    if (integralLimit > 0.0) {
+    /* 初始跟踪拍不施加积分限幅，让积分完整携带前段历史流量，实现无扰切换。
+     * 后续正常拍仍然限幅，防止积分饱和。 */
+    if (!isInitTracking && integralLimit > 0.0) {
         trackedIntegral = HYD_ClampReal(trackedIntegral, -integralLimit, integralLimit);
     }
 
@@ -1079,6 +1082,7 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
     HYD_PressureRippleCompOutput rippleOutput;
     HYD_REAL notchedPressure;
     HYD_REAL motionFlow = 0.0;
+    HYD_BOOL wasUninitialized;
 
     if (output == NULL) return;
 
@@ -1088,6 +1092,7 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
 
     if (segment == NULL || state == NULL || input == NULL) return;
 
+    wasUninitialized = !state->initialized;
     if (!state->initialized) {
         HYD_PressureController_InitState(state, input->measuredPressure,
             HYD_ClampReal(input->feedforwardFlow, input->outputMin, input->outputMax),
@@ -1313,7 +1318,8 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
                                                             feedforwardFlow + rippleFlow,
                                                             proportionalTerm,
                                                             derivativeTerm,
-                                                            trackedOutputFlow);
+                                                            trackedOutputFlow,
+                                                            wasUninitialized);
         } else {
             trackingTerm = trackedOutputFlow - (feedforwardFlow + rippleFlow)
                          - proportionalTerm - derivativeTerm;
