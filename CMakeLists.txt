@@ -44,6 +44,9 @@ target_link_libraries(test_motion_time_contract PRIVATE HydroMotionLib)
 add_executable(test_stop_decel_scaling tests/test_stop_decel_scaling.c)
 target_link_libraries(test_stop_decel_scaling PRIVATE HydroMotionLib)
 
+add_executable(test_stop_decel_1208_replay tests/test_stop_decel_1208_replay.c)
+target_link_libraries(test_stop_decel_1208_replay PRIVATE HydroMotionLib)
+
 add_executable(test_recipe_validator tests/test_recipe_validator.c)
 target_link_libraries(test_recipe_validator PRIVATE HydroMotionLib)
 
@@ -284,6 +287,7 @@ enable_testing()
 add_test(NAME test_motion_planner_time_ramp COMMAND test_motion_planner_time_ramp)
 add_test(NAME test_motion_time_contract COMMAND test_motion_time_contract)
 add_test(NAME test_stop_decel_scaling COMMAND test_stop_decel_scaling)
+add_test(NAME test_stop_decel_1208_replay COMMAND test_stop_decel_1208_replay)
 add_test(NAME test_recipe_validator COMMAND test_recipe_validator)
 add_test(NAME test_pressure_controller COMMAND test_pressure_controller)
 add_test(NAME test_pressure_ramp_time COMMAND test_pressure_ramp_time)
