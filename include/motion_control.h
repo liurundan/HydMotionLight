@@ -577,6 +577,14 @@ HYD_BOOL HYD_MotionControlFB_ResolveMaxTemplateVelocity(
     HYD_REAL *flowLimit,
     HYD_DiagnosticCode *code);
 
+/* Effective Stop ramp duration, scaled by the velocity change it has to remove
+ * (spec 2026-12-09). startMagnitude / referenceMagnitude are mm/s,
+ * configuredSeconds is s. Returns a value in [0, configuredSeconds]; an invalid
+ * start or reference falls back to configuredSeconds. */
+HYD_TIME HYD_ResolveStopRampSeconds(HYD_REAL startMagnitude,
+                                    HYD_REAL referenceMagnitude,
+                                    HYD_TIME configuredSeconds);
+
 /* Effective pressure mode forward flow cap in L/min, or zero if unavailable. */
 HYD_REAL HYD_MotionControlFB_GetPressureModeMaxFlow(const HYD_MotionControlFB *fb);
 

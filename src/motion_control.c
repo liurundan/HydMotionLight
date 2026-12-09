@@ -3485,6 +3485,26 @@ static HYD_BOOL HYD_PrepareMotionStopRequest(HYD_MotionControlFB* fb,
     return true;
 }
 
+HYD_TIME HYD_ResolveStopRampSeconds(HYD_REAL startMagnitude,
+                                    HYD_REAL referenceMagnitude,
+                                    HYD_TIME configuredSeconds)
+{
+    HYD_REAL magnitude = fabs(startMagnitude);
+    HYD_REAL reference = fabs(referenceMagnitude);
+    HYD_TIME limit = (isfinite(configuredSeconds) && configuredSeconds > 0.0)
+        ? configuredSeconds : 0.0;
+    HYD_TIME scaled;
+
+    if (!isfinite(magnitude) || !isfinite(reference) || reference <= 0.0) {
+        return limit;
+    }
+    scaled = limit * (magnitude / reference);
+    if (!isfinite(scaled) || scaled < 0.0) {
+        return 0.0;
+    }
+    return (scaled < limit) ? scaled : limit;
+}
+
 static void HYD_UpdateStopCompletion(HYD_MotionControlFB* fb,
                                      const HYD_MotionSegment* segment,
                                      HYD_REAL decelMag,
