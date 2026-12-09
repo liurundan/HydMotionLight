@@ -1949,13 +1949,16 @@ static void test_stop_takes_over_and_sets_commandaborted(bool stopDuringSustain)
                 "MoveContinuousAbsolute should report COMMANDABORTED after Stop takeover");
     ASSERT_TRUE(IEC_VAL(cmd.BUSY) == false,
                 "MoveContinuousAbsolute BUSY should clear after Stop takeover");
-    for (int step = 0; step < 50; ++step) {
+    /* Stop ramp time scales with |v0|/v_seg (spec 2026-12-09 §4): the position
+     * case starts at 10 of 25 mm/s, so its 100 ms ramp shrinks to 40 ms.
+     * Check mid-ramp for both phases. */
+    for (int step = 0; step < 20; ++step) {
         __HydMotion_framework_Publish();
         hold_stop_scan(&stop);
     }
     ASSERT_TRUE(core->STATE.plannedVelocity > 0.0f && core->STATE.plannedVelocity < firstVelocity &&
                 core->STATE.plannedFlow > 0.0f && IEC_VAL(stop.BUSY),
-                "Motion Stop should still be decelerating at 50 ms");
+                "Motion Stop should still be decelerating at 20 ms");
     for (int step = 0; step < 100 && !IEC_VAL(stop.DONE); ++step) {
         __HydMotion_framework_Publish();
         hold_stop_scan(&stop);

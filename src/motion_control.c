@@ -3720,7 +3720,13 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
             ? fb->_stopDeceleration
             : ((segment->maxDeceleration > 0.0f) ? segment->maxDeceleration : segment->maxAcceleration);
         HYD_REAL startMag = fabs(fb->_stopStartVel);
-        HYD_REAL rate = startMag / HYD_MotionTimeMsToSeconds(stopTimeMs);
+        /* 有效斜坡时长按速度变化量缩放：满速起停仍用配置时长，
+         * 低速起停按 |v0|/v_seg 比例缩短，可短于一个控制周期。 */
+        HYD_TIME stopRampSeconds = HYD_ResolveStopRampSeconds(
+            startMag, segment->maxVelocity, HYD_MotionTimeMsToSeconds(stopTimeMs));
+        HYD_REAL rate = (stopRampSeconds > 0.0)
+            ? startMag / stopRampSeconds
+            : 0.0f;
         decelMag = startMag - rate * stopElapsed;
         if (decelMag < 0.0f) {
             decelMag = 0.0f;
