@@ -2298,6 +2298,12 @@ static void HYD_AbortNow(HYD_MotionControlFB* fb,
     HYD_StateReporter_ApplySafeOutputs(fb);
     fb->_holdStateTime = 0.0;
     fb->_lastCommandedFlow = 0.0;
+    /* Abort ends any pending Stop; a takeover must not inherit its ramp. */
+    fb->_isStopping = false;
+    fb->_stopStartTime = 0.0;
+    fb->_simStopStartTick = 0U;
+    fb->_stopStartVel = 0.0;
+    fb->_stopDeceleration = 0.0;
     HYD_ResetReadyContextPreview(fb);
     HYD_StateReporter_ClearSegmentTag(fb);
     HYD_StateReporter_SetSegmentSource(fb, HYD_SEGMENT_SOURCE_NONE);
