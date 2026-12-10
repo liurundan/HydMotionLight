@@ -24,6 +24,10 @@ Subcommands (doc section in brackets):
     vp                  pressure-triggered V/P handover to the hold PI (§11 I5/I6)
     resonance           fit the resonance pole to measured closed-loop ringing (clamp doc §3.4)
     calibrate DATA_DIR  fit the forward Kq table and the stick-slip to old-parameter steps (clamp doc §5)
+    stall               1210 loaded inject stall into the velocity-segment limit, braking-point
+                        handover; --validate / --replay / --no-motion-ff (spec 2026-12-10 §3, §4.5, §5).
+                        Own plant (--load-plant, default scripts/plants/inject-load-1210.json),
+                        model in scripts/pressure_stall_model.py; --plant does not apply
 
 The built-in plant is inject-org-1126 (injection axis, screw at stop).
 --plant FILE.json replaces it (written by scripts/pressure_plant_ident.py
@@ -47,6 +51,8 @@ Examples:
     python scripts/pressure_loop_sim.py ripple docs/data_deg/inject-org-1126/pi --exclude close80 --gains 0.8/5.3 0.8/8
     python scripts/pressure_loop_sim.py limiter --gains 0.8/8 1.0/16
     python scripts/pressure_loop_sim.py vp --kp 0.8 --ki 5.3 --kq 1.1
+    python scripts/pressure_loop_sim.py stall --validate
+    python scripts/pressure_loop_sim.py stall --margin 6 --kq 0.85 --decel 8000
 """
 import argparse
 import glob
@@ -1192,6 +1198,25 @@ def cmd_toggle(args):
         w["t100"], w["peak"], w["s2"], "PASS" if ok else "FAIL"))
 
 
+def cmd_stall(args):
+    """spec 2026-12-10: loaded inject stall, braking-point handover (own plant, see pressure_stall_model)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import pressure_stall_model as psm
+    pj = psm._load_plant_json(args.load_plant)
+    if args.validate:
+        psm.validate(pj, args.data)
+        return
+    if args.replay:
+        psm.replay(pj, args.data, margin=args.margin, kq=args.kq, decel=args.decel)
+        return
+    fn_kw = dict(margin=args.margin, kq=args.kq, decel=args.decel)
+    if args.no_motion_ff:
+        psm.no_motion_ff(pj, args.data, **fn_kw)
+        return
+    print("margin %.1f bar, KqL %.2f, decel %.0f bar/s^2" % (args.margin, args.kq, args.decel))
+    print(psm.robust_summary(psm.robust_rows(pj, args.data, fn_kw)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--plant", help="plant JSON (pressure_plant_ident.py ident --json); default inject-org-1126")
@@ -1324,6 +1349,17 @@ def main():
     p.add_argument("--i0", type=float, default=0.0, help="integral carried in from the LP step [L/min]")
     p.add_argument("--ms", type=int, default=3000, help="HP step length [ms]")
     p.set_defaults(func=cmd_toggle)
+
+    p = sub.add_parser("stall", help="1210 loaded inject stall, pressure-limit braking point (spec 2026-12-10)")
+    p.add_argument("--validate", action="store_true", help="old limiter PI vs the two recordings (§3.1)")
+    p.add_argument("--replay", action="store_true", help="open-loop trigger replay of the recordings (§4.5)")
+    p.add_argument("--no-motion-ff", action="store_true", help="brake limiter without screw-motion FF (§4.7)")
+    p.add_argument("--margin", type=float, default=6.0, help="parameter 46 [bar]")
+    p.add_argument("--kq", type=float, default=0.85, help="parameter 47 [bar/s/rpm]")
+    p.add_argument("--decel", type=float, default=8000.0, help="reference brake decel [bar/s^2]")
+    p.add_argument("--data", default="docs/data_deg/1210", help="recording directory")
+    p.add_argument("--load-plant", default="scripts/plants/inject-load-1210.json", help="loaded plant JSON")
+    p.set_defaults(func=cmd_stall)
 
     args = ap.parse_args()
     load_plant(args.plant)

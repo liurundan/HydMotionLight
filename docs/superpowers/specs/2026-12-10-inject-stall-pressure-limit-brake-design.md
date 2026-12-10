@@ -145,7 +145,7 @@ A 的其他数据：
 |---|---|---|
 | 段开始 | `HYD_OutputLimiter_ResetState`（现有调用点，每段开始） | 待命；清参考、延迟线、积分；测量滤波置"待预置" |
 | 待命（每拍） | — | 输出 Qv（速度链路流量，含现有降额/软限位）；更新 Ṗ、vs |
-| 待命 → 交接后 | Plim − P ≤ D(v)，且未被段末判断（§4.5）推迟 | 参考 r = min(P + v·Td, Plim)；斜率 ṙ = (r < Plim) ? v : 0；延迟线第 j 格 = min(P + v·j·dt, Plim)，最旧一格 = P；积分 I = Q_prev − Qff(r, ṙ) − Kv·vs（无扰接续，Q_prev 为上一拍实际执行流量） |
+| 待命 → 交接后 | Plim − P ≤ D(v)，且未被段末判断（§4.5）推迟 | 参考 r = min(P + v·Td, Plim)；斜率 ṙ = (r < Plim) ? v : 0；延迟线第 j 格 = min(P + v·j·dt, Plim)，最旧一格 = min(P, Plim)；积分 I = Q_prev − Qff(r, ṙ) − Kv·vs（无扰接续，Q_prev 为上一拍实际执行流量） |
 | 交接后（每拍） | — | 按 §4.4 计算 |
 | 交接后 → 待命 | 本拍速度链路被选中（Q ≥ Qv），参考已到 Plim，且 P < Plim − REARM_BAR | 回到待命（负载消失，恢复速度控制） |
 
@@ -216,7 +216,7 @@ A 的其他数据：
 PLC：
 - `iec/ST_HydAxisRef.st` 新增 `rPressureLimitBrakeBar`、`rPressureLimitKq`，默认 0。
 - `iec/FB_HydAxis.st` 初始化时与参数 40–45 同样方式：> 0 才写 46 / 47。
-- 前提：`ACT_VELOCITY` 必须接实测螺杆速度（FB_HydAxis 现已接 `rActVelocity`）。若为 0，运动前馈失效，超调退回几十 bar。
+- 前提：`ACT_VELOCITY` 必须接实测螺杆速度（FB_HydAxis 现已接 `rActVelocity`）。若为 0，运动前馈失效：仿真（`stall --no-motion-ff`，名义对象，两份起点 × 3 个噪声种子）超调 1.7–1.8 bar，不会退回几十 bar（交接后积分被上限 Qhold 截住，流量直接压到保压流量附近），代价是到 118 bar 用时 0.74–0.84 s（接速度时 0.53–0.55 s）。
 - 前提：油缸面积已配置。射出向位置减小方向运动，方向解析为 RETRACT，Kv 取 `areaRetractMm2`（`HYD_CylinderConfig_GetVelocityToFlowGain`）；面积为 0 时退回参数 5（默认 0.2），运动前馈小约 5 倍。1210 录波已验证本机生效值为 17140 mm²：第 4 段 60 % 规划 1039 rpm = 0.6 × 80 mm/s × 1.028 × 21.05。不另加启用条件：Kv 错时效果退回现状，不比关闭更差。
 
 ### 4.8 轴数与内存
@@ -285,3 +285,4 @@ PLC：
 |---|---|---|
 | rev 1 | 2026-12-10 | 初稿。相对 2026-12-10 对话中给出的方案 A：去掉限压器陷波（§3.3）；增加积分上限 Qhold（§4.4）；反转只在 P > Plim 时允许；增加段末判断（§4.5）；速度取 `AXIS_REF.velocity` 而非位置导数 |
 | rev 2 | 2026-12-10 | 审稿后：U5 对外限压标志改由 `pressureLimitReached` 驱动，按实际压力 Plim − 2 bar 锁存（§4.2、§4.4、§4.6、R2；仿真核验置位压力 118.0–118.8 bar）；补 InEndVelocity 锁存说明；补油缸面积前提及录波核验（§4.7）；补负泵速通路实证、两处 0 下限、CLAUDE.md 约束 1 修订（§4.4）；补反转卸压作用的仿真对比（§3.2）；仿真参考实现入 `docs/data_deg/1210/sim_ref/`（§5） |
+| rev 3 | 2026-12-10 | 仿真工具入库（`pressure_loop_sim.py stall`，复现 `final15.py` 每段重置一行）：§4.3 延迟线最旧一格改为 min(P, Plim)；§4.7 "未接速度"的后果按 `stall --no-motion-ff` 实测改写（超调 1.7–1.8 bar、到 118 bar 慢约 0.2–0.3 s，原"退回几十 bar"出自加积分上限之前） |
