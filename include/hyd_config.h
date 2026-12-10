@@ -465,6 +465,38 @@ typedef HYD_REAL HYD_TIME;
 #define HYD_THRESH_PRESSURE_LIMIT_PI_KP          1.0f   /* L/min per bar */
 #define HYD_THRESH_PRESSURE_LIMIT_PI_KI          16.0f  /* L/min per (bar·s) */
 
+/* 速度段限压制动点交接（spec 2026-12-10 §4.2），参数 46 > 0 时启用。 */
+
+/* 参考轨迹制动减速度。单位：bar/s²。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_BRAKE_DECEL
+    #define HYD_THRESH_PRESSURE_LIMIT_BRAKE_DECEL 8000.0f
+#endif
+
+/* 参考轨迹在制动曲线允许范围内的最低爬升速率。单位：bar/s。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_REF_MIN_RATE
+    #define HYD_THRESH_PRESSURE_LIMIT_REF_MIN_RATE 50.0f
+#endif
+
+/* 螺杆速度一阶低通系数。无量纲。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_VEL_ALPHA
+    #define HYD_THRESH_PRESSURE_LIMIT_VEL_ALPHA 0.1f
+#endif
+
+/* 速度链路重新被选中且 P < Plim − 此值时回到待命。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_REARM_BAR
+    #define HYD_THRESH_PRESSURE_LIMIT_REARM_BAR 5.0f
+#endif
+
+/* 段末判断需要的最低螺杆速度。单位：mm/s。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_GUARD_MIN_VEL
+    #define HYD_THRESH_PRESSURE_LIMIT_GUARD_MIN_VEL 1.0f
+#endif
+
+/* 对外限压标志置位门槛：P ≥ Plim − 此值。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_REACHED_BAR
+    #define HYD_THRESH_PRESSURE_LIMIT_REACHED_BAR 2.0f
+#endif
+
 /* Retained for source compatibility with older integrations. Process
  * pressure limiting no longer escalates these timers to a library fault. */
 #define HYD_THRESH_PRESSURE_LIMIT_DEBOUNCE_S     0.20f
@@ -672,7 +704,7 @@ typedef HYD_REAL HYD_TIME;
 #define HYD_THRESH_SOFT_LIMIT_FAULT_DEBOUNCE_S   0.50f
 
 
-#define HYD_MAX_AXIS_MOTION  20 /* 最大液压轴数量，包括合模、射胶、顶出、座台、中子等 */
+#define HYD_MAX_AXIS_MOTION  16 /* 最大液压轴数量，包括合模、射胶、顶出、座台、中子等；20 → 16 腾出 .motionAlgoSection 空间（spec 2026-12-10 U3） */
 
 /* STM32 目标上 .motionAlgoSection 的容量（motion_interface.c 把
  * HYD_MotionControlFB_inst[HYD_MAX_AXIS_MOTION] 放在该段）。63 KB = 64,512 B。

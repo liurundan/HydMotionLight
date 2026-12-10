@@ -4,7 +4,7 @@
 #include "motion_control.h"
 #include "toggle_mechanism_pool.h"
 
-#define HYD_BASELINE_MOTION_FB_BYTES 3448U /* host ABI without toggle telemetry; +104 for the 2-DOF pressure loop (2026-11-23); +8 pressure-limit PI params 40/41 (2026-11-26); +8 params 43/44 (2026-12-05); +32 push state + notch (2026-12-05); +16 pressure motion flow feed, parameter 45 (2026-12-06) */
+#define HYD_BASELINE_MOTION_FB_BYTES 3456U /* host ABI without toggle telemetry; +104 for the 2-DOF pressure loop (2026-11-23); +8 pressure-limit PI params 40/41 (2026-11-26); +8 params 43/44 (2026-12-05); +32 push state + notch (2026-12-05); +16 pressure motion flow feed, parameter 45 (2026-12-06); +8 params 46/47 (2026-12-10) */
 
 static HYD_TogglePreparedConfig validated_default(void)
 {

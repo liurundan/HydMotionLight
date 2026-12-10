@@ -609,6 +609,8 @@ typedef enum {
     HYD_PARAM_PRESSURE_NOTCH_HZ,        /* Hz; PI feedback notch centre (spec 2026-12-05 §4.2), model path only (parameter 37 > 0); 0 = off, else [HYD_PRESSURE_NOTCH_MIN_HZ, HYD_PRESSURE_NOTCH_MAX_HZ] */
     HYD_PARAM_PRESSURE_PUSH_MIN_BAR,    /* bar; pressure push/handover only for targets >= this (spec 2026-12-05 §4.1), 0 = off */
     HYD_PARAM_PRESSURE_MOTION_MIN_VEL,  /* mm/s; pressure-segment motion flow feed below parameter 44 (docs/data_deg/bug3/105_PI低压模保提速方案.md §3), 0 = off */
+    HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, /* bar; motion-segment pressure-limit braking margin (spec 2026-12-10 §4), 0 = off */
+    HYD_PARAM_PRESSURE_LIMIT_KQ,        /* bar/s per rpm; pressure-limit brake feedforward Kq, 0 uses parameter 37 */
     HYD_PARAM_COUNT
 } HYD_ParameterNumber;
 
@@ -653,6 +655,8 @@ typedef struct {
     HYD_REAL pressureNotchHz;            /* Hz; PI feedback notch, 0 = off */
     HYD_REAL pressurePushMinBar;         /* bar; push/handover gate, 0 = off */
     HYD_REAL pressureMotionMinVel;       /* mm/s; motion flow feed threshold, 0 = off */
+    HYD_REAL pressureLimitBrakeBar;      /* bar; pressure-limit braking margin, 0 = off */
+    HYD_REAL pressureLimitKq;            /* bar/s per rpm; pressure-limit brake Kq, 0 uses parameter 37 */
 } HYD_MotionFBParams;
 
 /* ============================================================================

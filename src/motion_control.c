@@ -4232,6 +4232,8 @@ void HYD_MotionControlFB_Init(HYD_MotionControlFB* fb) {
     fb->_params.pressureNotchHz = 0.0f;
     fb->_params.pressurePushMinBar = 0.0f;
     fb->_params.pressureMotionMinVel = 0.0f;
+    fb->_params.pressureLimitBrakeBar = 0.0f;
+    fb->_params.pressureLimitKq = 0.0f;
 
     /* Legacy defaults — used when pumpConfig/cylinderConfig are not configured.
      * pumpConfig and cylinderConfig are zero after memset — inactive by default. */
@@ -4878,6 +4880,8 @@ HYD_BOOL HYD_MotionControlFB_ReadParameter(const HYD_MotionControlFB* fb, int pa
         case HYD_PARAM_PRESSURE_NOTCH_HZ:              *value = fb->_params.pressureNotchHz; break;
         case HYD_PARAM_PRESSURE_PUSH_MIN_BAR:          *value = fb->_params.pressurePushMinBar; break;
         case HYD_PARAM_PRESSURE_MOTION_MIN_VEL:        *value = fb->_params.pressureMotionMinVel; break;
+        case HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR:       *value = fb->_params.pressureLimitBrakeBar; break;
+        case HYD_PARAM_PRESSURE_LIMIT_KQ:              *value = fb->_params.pressureLimitKq; break;
         default: return false;
     }
     return true;
@@ -5063,6 +5067,14 @@ HYD_BOOL HYD_MotionControlFB_WriteParameter(HYD_MotionControlFB* fb, int paramNu
         case HYD_PARAM_PRESSURE_MOTION_MIN_VEL:
             if (!isfinite(value) || value < 0.0f) return false;
             fb->_params.pressureMotionMinVel = value;
+            break;
+        case HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR:
+            if (!isfinite(value) || value < 0.0f) return false;
+            fb->_params.pressureLimitBrakeBar = value;
+            break;
+        case HYD_PARAM_PRESSURE_LIMIT_KQ:
+            if (!isfinite(value) || value < 0.0f) return false;
+            fb->_params.pressureLimitKq = value;
             break;
         default: return false;
     }
