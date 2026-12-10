@@ -203,6 +203,9 @@ target_link_libraries(test_pressure_motion_feed PRIVATE HydroMotionLib)
 add_executable(test_pressure_motion_feed_closed_loop tests/test_pressure_motion_feed_closed_loop.c)
 target_link_libraries(test_pressure_motion_feed_closed_loop PRIVATE HydroMotionLib)
 
+add_executable(test_pressure_limit_brake_closed_loop tests/test_pressure_limit_brake_closed_loop.c)
+target_link_libraries(test_pressure_limit_brake_closed_loop PRIVATE HydroMotionLib m)
+
 add_executable(test_pressure_hold_feedforward tests/test_pressure_hold_feedforward.c)
 target_link_libraries(test_pressure_hold_feedforward PRIVATE HydroMotionLib)
 
@@ -341,6 +344,7 @@ add_test(NAME test_notch_filter COMMAND test_notch_filter)
 add_test(NAME test_pressure_push_closed_loop COMMAND test_pressure_push_closed_loop)
 add_test(NAME test_pressure_motion_feed COMMAND test_pressure_motion_feed)
 add_test(NAME test_pressure_motion_feed_closed_loop COMMAND test_pressure_motion_feed_closed_loop)
+add_test(NAME test_pressure_limit_brake_closed_loop COMMAND test_pressure_limit_brake_closed_loop)
 add_test(NAME test_pressure_hold_feedforward COMMAND test_pressure_hold_feedforward)
 add_test(NAME test_fault_recovery
          COMMAND test_fault_recovery

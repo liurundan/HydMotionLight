@@ -467,6 +467,14 @@ static HYD_REAL HYD_GetDrivenVelocity(const HYD_MotionControlFB* fb) {
     return 0.0f;
 }
 
+/* 沿驱动方向（_lastActiveDirection）投影，规则同 HYD_GetDrivenVelocity：
+ * 正向取原值，负向取反，其余为 0（spec 2026-12-10 §4.2 vs、§4.5 剩余行程）。 */
+static HYD_REAL HYD_ProjectOnDriveDirection(const HYD_MotionControlFB* fb, HYD_REAL value) {
+    if (fb->_lastActiveDirection == HYD_DIRECTION_POSITIVE) return value;
+    if (fb->_lastActiveDirection == HYD_DIRECTION_NEGATIVE) return -value;
+    return 0.0f;
+}
+
 static HYD_TIME HYD_GetControlTimestamp(const HYD_MotionControlFB* fb) {
     if (HYD_UseSimulationFixedStep(fb)) {
         return HYD_GetSegmentElapsedTime(fb);
@@ -3709,6 +3717,18 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
     limiterInput.previousCommandFlow = fb->_lastCommandedFlow;
     limiterInput.deltaTime = deltaTime;
 
+    /* 限压制动点交接（spec 2026-12-10 §4.1–§4.5）：7 个字段每拍无条件赋值（含 Stop 拍），
+     * 是否启用由 HYD_OutputLimiter_IsBrakeEnabled 判断；参数 46 = 0 时不启用。 */
+    limiterInput.pressureLimitBrakeMarginBar = fb->_params.pressureLimitBrakeBar;
+    limiterInput.pressureLimitKq = (fb->_params.pressureLimitKq > 0.0f)
+        ? fb->_params.pressureLimitKq : fb->_params.kqBarPerSecRpm;
+    limiterInput.ksysBarPerRpm = fb->_params.ksysBarPerRpm;
+    limiterInput.velocityToFlowGain = segment->velocityToFlowGain;
+    limiterInput.drivenVelocity = HYD_ProjectOnDriveDirection(fb, fb->AXIS_REF.velocity);
+    limiterInput.hasTargetPosition = (segment->mode == HYD_MODE_POSITION) ? true : false;
+    limiterInput.remainingStroke = HYD_ProjectOnDriveDirection(
+        fb, segment->targetPosition - fb->AXIS_REF.position);
+
     /* 软限位参数（使用电子尺位置反馈） */
     limiterInput.actualPosition = fb->AXIS_REF.position;
     limiterInput.strokeMm = fb->cylinderConfig.strokeMm;
@@ -3716,6 +3736,11 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
     limiterInput.softLimitBandMm = fb->cylinderConfig.softLimitBandMm;
     limiterInput.direction = segment->direction;
     limiterInput.currentTime = fb->AXIS_REF.timestamp;
+
+    /* 制动模式：下限放开到反转卸压，限压器只在 P > Plim 时使用（spec 2026-12-10 §4.4 第 5 条） */
+    if (HYD_OutputLimiter_IsBrakeEnabled(&limiterInput)) {
+        limiterInput.minimumFlow = HYD_GetPressureReliefFlow(fb);
+    }
 
     /* 压力闭环段允许小幅负流量/负转速，用于快速卸压 */
     limiterInput.allowNegativeFlow = limiterInput.minimumFlow < 0.0;
@@ -3783,7 +3808,8 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
 
     plannerOutput.targetFlow = pumpOutput.commandFlow;
     executionReference.flowReference = pumpOutput.commandFlow;
-    if (limiterOutput.pressureLimitActive) {
+    /* 对外限压标志：实际压力已到限压值（spec 2026-12-10 §4.6）；参数 46 = 0 时等同 pressureLimitActive */
+    if (limiterOutput.pressureLimitReached) {
         fb->STATE.limitFlags |= HYD_LIMIT_FLAG_PRESSURE;
     }
     if (limiterOutput.softLimitActive) {
