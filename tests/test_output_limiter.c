@@ -509,6 +509,10 @@ typedef struct {
 
 static HYD_GoldenCoverage g_goldenCoverage;
 
+/* 每拍 pressureLimitReached != pressureLimitActive 的拍数（spec 2026-12-10 §4.4 第 7 条：
+ * 非制动模式下两者恒等）。每次 run_golden_sequence 开始时清零。 */
+static int g_reachedMismatch;
+
 /* Numerical Recipes 32 位 LCG，取高 24 位映射到 [−0.3, 0.3) bar */
 static HYD_REAL golden_noise(uint32_t* seed) {
     *seed = *seed * 1664525u + 1013904223u;
@@ -548,6 +552,7 @@ static uint32_t run_golden_sequence(void (*fill)(HYD_OutputLimiterInput*)) {
     int step;
 
     memset(&g_goldenCoverage, 0, sizeof(g_goldenCoverage));
+    g_reachedMismatch = 0;
     HYD_OutputLimiter_ResetState(&state);
 
     for (step = 0; step < 3000; ++step) {
@@ -597,6 +602,9 @@ static uint32_t run_golden_sequence(void (*fill)(HYD_OutputLimiterInput*)) {
         if (output.derated && input.protectionAction == HYD_PROTECTION_ACTION_DERATE) {
             g_goldenCoverage.derate++;
         }
+        if (output.pressureLimitReached != output.pressureLimitActive) {
+            g_reachedMismatch++;
+        }
         wasActive = output.pressureLimitActive;
 
         /* 1800 拍前压力由积分对象给出（用上一拍执行流量）；之后由负载下降规定 */
@@ -618,6 +626,7 @@ static void test_pressure_limit_golden_sequence(void) {
     assert(g_goldenCoverage.release > 0);
     assert(g_goldenCoverage.softLimitWins > 0);
     assert(g_goldenCoverage.derate > 0);
+    assert(g_reachedMismatch == 0);
 #if HYD_REAL_PRECISION_FLOAT
     assert(run_golden_sequence(NULL) == HYD_LIMITER_GOLDEN_HASH);
 #endif
@@ -626,6 +635,437 @@ static void test_pressure_limit_golden_sequence(void) {
            g_goldenCoverage.takeover, g_goldenCoverage.integralAtZero,
            g_goldenCoverage.release, g_goldenCoverage.softLimitWins,
            g_goldenCoverage.derate);
+}
+
+/* ============================================================================
+ * 限压制动点交接（spec 2026-12-10 §4.3–§4.5、§6）
+ * ============================================================================ */
+
+/* 公共输入：init_pressure_limit_input（G 20、Plim 140、Q_v 50、dt 1 ms）基础上
+ * M 6、Kq 0.85、ksys 3.8、Kv 1.028、vs 30、minimumFlow −15、Kp 0.3、Ki 2.2。
+ * Td 12 ms、DECEL 8000：D(200) = 2.4 + 2.5 + 6 = 10.9 bar；Qhold = 140/(3.8·20) = 1.842 L/min。 */
+static void init_brake_input(HYD_OutputLimiterInput* input) {
+    init_pressure_limit_input(input);
+    input->pressureLimitBrakeMarginBar = 6.0f;
+    input->pressureLimitKq = 0.85f;
+    input->ksysBarPerRpm = 3.8f;
+    input->velocityToFlowGain = 1.028f;
+    input->drivenVelocity = 30.0f;
+    input->minimumFlow = -15.0f;
+    input->pressureLimitKp = 0.3f;
+    input->pressureLimitKi = 2.2f;
+}
+
+/* 新字段全部填上，只有 margin = 0（制动模式不启用）；不动 minimumFlow。无跨拍状态。 */
+static void fill_brake_fields_margin_zero(HYD_OutputLimiterInput* input) {
+    input->pressureLimitBrakeMarginBar = 0.0f;
+    input->pressureLimitKq = 0.85f;
+    input->ksysBarPerRpm = 3.8f;
+    input->velocityToFlowGain = 1.028f;
+    input->drivenVelocity = 30.0f;
+    input->hasTargetPosition = true;
+    input->remainingStroke = 10.0f;
+}
+
+/* P 以 0.2 bar/拍从 60 爬升（Ṗ 收敛到 200 bar/s），直到交接，返回交接拍的 P。
+ * 交接前每拍：未交接、未选中、输出 Q_v。 */
+static HYD_REAL brake_ramp_until_handover(HYD_OutputLimiterInput* input,
+                                          HYD_OutputLimiterState* state,
+                                          HYD_OutputLimiterOutput* output) {
+    int step;
+
+    HYD_OutputLimiter_ResetState(state);
+    for (step = 0; step < 500; ++step) {
+        input->actualPressure = 60.0f + 0.2f * (HYD_REAL)step;
+        HYD_OutputLimiter_ExecuteWithProtection(input, state, output);
+        if (state->brakeEngaged) {
+            return input->actualPressure;
+        }
+        assert(output->pressureLimitActive == false);
+        assert(output->pressureLimitReached == false);
+        assert(output->commandFlow == input->requestedFlow);
+    }
+    assert(0 && "no handover below 160 bar");
+    return 0.0f;
+}
+
+/* 1. 参数 46 = 0 逐拍一致；新字段填满但 margin = 0 也一致；非制动模式下 reached ≡ active */
+static void test_brake_off_matches_golden_sequence(void) {
+    uint32_t hash = run_golden_sequence(fill_brake_fields_margin_zero);
+
+    assert(g_goldenCoverage.takeover > 0);
+    assert(g_reachedMismatch == 0);
+#if HYD_REAL_PRECISION_FLOAT
+    assert(hash == HYD_LIMITER_GOLDEN_HASH);
+    assert(run_golden_sequence(NULL) == HYD_LIMITER_GOLDEN_HASH);
+    assert(g_reachedMismatch == 0);
+#else
+    (void)hash;
+#endif
+    printf("test_brake_off_matches_golden_sequence PASSED\n");
+}
+
+/* 2. 启用条件（§4.1）任一缺失 → 现有 PI，逐拍与不填制动字段时相同 */
+static void test_brake_disabled_when_any_condition_missing(void) {
+    HYD_OutputLimiterInput bad;
+    int which;
+
+    init_brake_input(&bad);
+    assert(HYD_OutputLimiter_IsBrakeEnabled(&bad));
+    assert(!HYD_OutputLimiter_IsBrakeEnabled(NULL));
+    bad.pressureLimitBrakeMarginBar = -6.0f;
+    assert(!HYD_OutputLimiter_IsBrakeEnabled(&bad));
+    bad.pressureLimitBrakeMarginBar = NAN;
+    assert(!HYD_OutputLimiter_IsBrakeEnabled(&bad));
+    bad.pressureLimitBrakeMarginBar = INFINITY;
+    assert(!HYD_OutputLimiter_IsBrakeEnabled(&bad));
+
+    for (which = 0; which < 5; ++which) {
+        HYD_OutputLimiterInput brake;   /* 制动字段填满，缺一项 */
+        HYD_OutputLimiterInput plain;   /* 制动字段全 0 */
+        HYD_OutputLimiterState brakeState;
+        HYD_OutputLimiterState plainState;
+        HYD_OutputLimiterOutput brakeOut;
+        HYD_OutputLimiterOutput plainOut;
+        int selectedScans = 0;
+        int step;
+
+        init_brake_input(&brake);
+        brake.hasTargetPosition = true;
+        brake.remainingStroke = 10.0f;
+        switch (which) {
+        case 0: brake.pressureLimitBrakeMarginBar = 0.0f; break;
+        case 1: brake.pressureLimitKq = 0.0f; break;
+        case 2: brake.ksysBarPerRpm = 0.0f; break;
+        case 3: brake.velocityToFlowGain = 0.0f; break;
+        default: brake.effectiveMaxPressure = 0.0f; break;
+        }
+        assert(!HYD_OutputLimiter_IsBrakeEnabled(&brake));
+
+        plain = brake;
+        plain.pressureLimitBrakeMarginBar = 0.0f;
+        plain.pressureLimitKq = 0.0f;
+        plain.ksysBarPerRpm = 0.0f;
+        plain.velocityToFlowGain = 0.0f;
+        plain.drivenVelocity = 0.0f;
+        plain.hasTargetPosition = false;
+        plain.remainingStroke = 0.0f;
+        HYD_OutputLimiter_ResetState(&brakeState);
+        HYD_OutputLimiter_ResetState(&plainState);
+
+        /* P 以 0.2 bar/拍从 100 升到 160 后保持：现有 PI 在 140 附近接管 */
+        for (step = 0; step < 600; ++step) {
+            HYD_REAL pressure = 100.0f + 0.2f * (HYD_REAL)step;
+
+            brake.actualPressure = (pressure < 160.0f) ? pressure : 160.0f;
+            plain.actualPressure = brake.actualPressure;
+            HYD_OutputLimiter_ExecuteWithProtection(&brake, &brakeState, &brakeOut);
+            HYD_OutputLimiter_ExecuteWithProtection(&plain, &plainState, &plainOut);
+            assert(brakeOut.commandFlow == plainOut.commandFlow);
+            assert(brakeOut.pumpSpeed == plainOut.pumpSpeed);
+            assert(brakeOut.pressureLimitActive == plainOut.pressureLimitActive);
+            assert(brakeOut.pressureLimitReached == brakeOut.pressureLimitActive);
+            assert(brakeOut.derated == plainOut.derated);
+            assert(brakeState.pressureLimitIntegral == plainState.pressureLimitIntegral);
+            assert(!brakeState.brakeEngaged);
+            if (brakeOut.pressureLimitActive) {
+                selectedScans++;
+            }
+            brake.previousCommandFlow = plainOut.commandFlow;
+            plain.previousCommandFlow = plainOut.commandFlow;
+        }
+        assert((which < 4) ? (selectedScans > 0) : (selectedScans == 0));
+    }
+    printf("test_brake_disabled_when_any_condition_missing PASSED\n");
+}
+
+/* 3. 待命到 Plim − P ≤ D(v)：D(200) = 10.9 → P ≥ 129.1 才交接 */
+static void test_brake_waits_until_braking_point(void) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+    HYD_REAL handover;
+
+    init_brake_input(&input);
+    handover = brake_ramp_until_handover(&input, &state, &output);
+    /* 交接前每拍都未交接（P < handover），所以 handover ≥ 129.0 即 "P < 129.0 时不交接" */
+    assert(handover >= 129.0f && handover <= 129.3f);
+    assert_real_eq(state.brakeRate, 200.0f, 0.1f, "pressure rate converged to 200 bar/s");
+    printf("test_brake_waits_until_braking_point PASSED (handover at %.2f bar)\n",
+           (double)handover);
+}
+
+/* 4. 交接拍无扰：输出 = 上一拍流量；参考超前 Td 并走一拍；延迟线沿实测斜率预置 */
+static void test_brake_handover_is_bumpless_and_seeds_delay_line(void) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+    HYD_REAL handover;
+    HYD_REAL lead;
+
+    init_brake_input(&input);
+    input.previousCommandFlow = 40.0f;
+    handover = brake_ramp_until_handover(&input, &state, &output);
+    lead = handover + 200.0f * 0.012f;
+
+    assert(output.pressureLimitActive == true);
+    assert(output.pressureLimitReached == false);
+    assert(fabsf(output.commandFlow - 40.0f) <= 0.05f);
+    assert_real_eq(state.brakeReference, ((lead < 140.0f) ? lead : 140.0f) + 200.0f * 0.001f,
+                   1e-3f, "reference = min(P_h + v*Td, Plim) + v*dt");
+    assert_real_eq(state.brakeDelay[5], handover + 200.0f * 0.005f, 1e-3f,
+                   "delay cell 5 = P_h + v*5*dt");
+    assert(state.brakeDelay[0] == state.brakeReference);  /* 最旧一格（P_h）已取出，换成本拍 r */
+    assert(state.brakeDelayIndex == 1U);
+    printf("test_brake_handover_is_bumpless_and_seeds_delay_line PASSED\n");
+}
+
+/* 5. 下限：P ≤ Plim 时 0，P > Plim 时 minFlow（反转卸压 −15 L/min） */
+static void test_brake_floor_zero_below_limit_and_relief_above(void) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+
+    init_brake_input(&input);
+    input.drivenVelocity = 0.0f;
+    input.previousCommandFlow = 0.0f;
+    input.pressureLimitKp = 5.0f;
+    HYD_OutputLimiter_ResetState(&state);
+
+    /* 首拍 P 134.5：v = 0，Plim − P = 5.5 ≤ M，交接 */
+    input.actualPressure = 134.5f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(state.brakeEngaged);
+    assert(output.pressureLimitActive);
+
+    input.actualPressure = 139.9f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(output.pressureLimitActive);
+    assert(output.commandFlow == 0.0f);
+    assert(output.pumpSpeed == 0.0f);
+
+    input.actualPressure = 140.0f;  /* 反转下限要求 P 严格大于 Plim */
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(output.commandFlow == 0.0f);
+    assert(output.pumpSpeed == 0.0f);
+
+    input.actualPressure = 145.0f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(output.pressureLimitActive);
+    assert(output.commandFlow == -15.0f);
+    assert(output.pumpSpeed == -300.0f);
+    printf("test_brake_floor_zero_below_limit_and_relief_above PASSED\n");
+}
+
+/* 6. 积分限在 [−base, Qhold]，两端都能到达（参考到 Plim 后 base = Qhold + Kv·vs） */
+static void test_brake_integral_limits(void) {
+    const HYD_REAL hold = 140.0f / (3.8f * 20.0f);
+    const HYD_REAL base = hold + 1.028f * 30.0f;
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+    int step;
+
+    init_brake_input(&input);
+    HYD_OutputLimiter_ResetState(&state);
+    input.actualPressure = 134.5f;  /* 首拍交接 */
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(state.brakeEngaged);
+
+    /* P 145 高于参考：P > Plim 时下限 −15，输出不触底，积分一直向下积 */
+    input.actualPressure = 145.0f;
+    for (step = 0; step < 6000; ++step) {
+        HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+        assert(state.brakeEngaged);
+        assert(output.pressureLimitActive);
+        assert(state.pressureLimitIntegral <= hold + 1e-6f);
+        if (state.brakeReferenceRate == 0.0f) {
+            assert(state.pressureLimitIntegral >= -base - 1e-4f);
+        }
+    }
+    assert(state.brakeReference == 140.0f);
+    assert_real_eq(state.pressureLimitIntegral, -base, 1e-3f, "integral reaches -base");
+
+    /* P 130 低于参考：积分向上积到 Qhold 为止 */
+    input.actualPressure = 130.0f;
+    for (step = 0; step < 4000; ++step) {
+        HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+        assert(state.brakeEngaged);
+        assert(output.pressureLimitActive);
+        assert(state.pressureLimitIntegral <= hold + 1e-6f);
+    }
+    assert_real_eq(state.pressureLimitIntegral, hold, 1e-3f, "integral reaches Qhold");
+    printf("test_brake_integral_limits PASSED\n");
+}
+
+/* 7. 段末判断（§4.5）：按位置切段前到不了 Plim 时推迟；Plim − M 兜底 */
+static HYD_REAL brake_handover_pressure(HYD_REAL drivenVelocity,
+                                        HYD_BOOL hasTargetPosition,
+                                        HYD_REAL remainingStroke) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+
+    init_brake_input(&input);
+    input.drivenVelocity = drivenVelocity;
+    input.hasTargetPosition = hasTargetPosition;
+    input.remainingStroke = remainingStroke;
+    return brake_ramp_until_handover(&input, &state, &output);
+}
+
+static void test_brake_segment_end_guard(void) {
+    HYD_REAL normal = brake_handover_pressure(30.0f, false, 0.0f);
+    HYD_REAL guarded = brake_handover_pressure(30.0f, true, 0.2f);
+
+    assert(normal >= 129.0f && normal <= 129.3f);
+    /* P + 200·0.2/30 + 6 < 140 ⇔ P < 132.67：推迟，且在 Plim − M = 134 之前交接 */
+    assert(guarded > 132.5f && guarded <= 134.0f);
+    assert(brake_handover_pressure(30.0f, false, 0.2f) == normal);
+    assert(brake_handover_pressure(30.0f, true, 0.0f) == normal);
+    assert(brake_handover_pressure(30.0f, true, -1.0f) == normal);
+    /* vs 0.5 < GUARD_MIN_VEL：不推迟（否则 P + 200·0.001/0.5 + 6 < 140 推迟到 133.6） */
+    assert(brake_handover_pressure(0.5f, true, 0.001f) == normal);
+    printf("test_brake_segment_end_guard PASSED (guarded handover at %.2f bar)\n",
+           (double)guarded);
+}
+
+/* 8. 负载消失：速度链路重新被选中、参考已到 Plim、P < Plim − REARM → 回到待命 */
+static void test_brake_rearm_when_load_releases(void) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+    int released = -1;
+    int step;
+
+    init_brake_input(&input);
+    HYD_OutputLimiter_ResetState(&state);
+    input.actualPressure = 140.0f;
+    for (step = 0; step < 50; ++step) {
+        HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+        input.previousCommandFlow = output.commandFlow;
+        if (state.brakeEngaged && state.brakeReference == 140.0f && output.pressureLimitActive) {
+            break;
+        }
+    }
+    assert(state.brakeEngaged && state.brakeReference == 140.0f);
+    assert(output.pressureLimitActive && output.pressureLimitReached);
+
+    input.actualPressure = 130.0f;
+    input.drivenVelocity = 60.0f;
+    for (step = 0; step < 30; ++step) {
+        HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+        input.previousCommandFlow = output.commandFlow;
+        if (!output.pressureLimitActive) {
+            assert(!state.brakeEngaged);
+            assert(!output.pressureLimitReached);
+            assert(output.commandFlow == 50.0f);
+            released = step;
+            break;
+        }
+        assert(output.pressureLimitReached);
+    }
+    assert(released >= 0);
+    printf("test_brake_rearm_when_load_releases PASSED (released after %d scans)\n", released + 1);
+}
+
+/* 9. 对外限压标志（§4.4 第 7 条）：被选中且交接后 P 曾到 Plim − 2 bar，锁存 */
+static void test_brake_reached_flag_latches_at_limit_minus_2(void) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+
+    init_brake_input(&input);
+    input.previousCommandFlow = 40.0f;
+    (void)brake_ramp_until_handover(&input, &state, &output);
+    assert(output.pressureLimitActive && !output.pressureLimitReached);
+
+    input.actualPressure = 130.0f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(output.pressureLimitActive && !output.pressureLimitReached);
+
+    input.actualPressure = 138.0f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(output.pressureLimitActive && output.pressureLimitReached);
+
+    input.actualPressure = 137.0f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(output.pressureLimitActive && output.pressureLimitReached);
+    printf("test_brake_reached_flag_latches_at_limit_minus_2 PASSED\n");
+}
+
+/* 10. 交接后制动模式失效（margin 置 0）：清制动状态，本拍即现有 PI 从 previousCommandFlow 起算 */
+static void test_brake_falls_back_when_disabled_mid_engagement(void) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterInput reference;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterState referenceState;
+    HYD_OutputLimiterOutput output;
+    HYD_OutputLimiterOutput referenceOut;
+    HYD_REAL handover;
+
+    init_brake_input(&input);
+    input.previousCommandFlow = 40.0f;
+    handover = brake_ramp_until_handover(&input, &state, &output);
+    assert(state.brakeEngaged && output.pressureLimitActive);
+
+    input.pressureLimitBrakeMarginBar = 0.0f;
+    input.actualPressure = handover + 0.2f;
+    reference = input;
+    HYD_OutputLimiter_ResetState(&referenceState);
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    HYD_OutputLimiter_ExecuteWithProtection(&reference, &referenceState, &referenceOut);
+
+    assert(!state.brakeEngaged);
+    assert(!state.brakeReachedLatch);
+    assert(output.commandFlow == referenceOut.commandFlow);
+    assert(output.pumpSpeed == referenceOut.pumpSpeed);
+    assert(output.pressureLimitActive == referenceOut.pressureLimitActive);
+    assert(output.pressureLimitReached == output.pressureLimitActive);
+    assert(state.pressureLimitIntegral == referenceState.pressureLimitIntegral);
+    assert_real_eq(output.commandFlow, 40.0f + 0.3f * (140.0f - input.actualPressure), 1e-4f,
+                   "existing PI restarts from previousCommandFlow");
+    printf("test_brake_falls_back_when_disabled_mid_engagement PASSED\n");
+}
+
+/* 11. Review Focus 1：段内改 Plim → 回到待命，按新 Plim 重新判断制动点 */
+static void test_brake_plim_change_rearms(void) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+
+    init_brake_input(&input);
+    (void)brake_ramp_until_handover(&input, &state, &output);
+    assert(state.brakeEngaged && state.brakeLimit == 140.0f);
+
+    input.effectiveMaxPressure = 160.0f;
+    input.actualPressure = 120.0f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+    assert(!state.brakeEngaged);
+    assert(!output.pressureLimitActive && !output.pressureLimitReached);
+    assert(output.commandFlow == 50.0f);
+    printf("test_brake_plim_change_rearms PASSED\n");
+}
+
+/* 12. Review Focus 4：段开始已高于 Plim → 第一拍交接，v = 0，延迟线全为 min(P, Plim) */
+static void test_brake_engages_on_first_scan_inside_zone(void) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+    int index;
+
+    init_brake_input(&input);
+    HYD_OutputLimiter_ResetState(&state);
+    input.actualPressure = 141.0f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+
+    assert(state.brakeEngaged);
+    assert(state.brakeRate == 0.0f);
+    assert(output.commandFlow <= 50.0f);
+    assert(state.brakeReference == 140.0f && state.brakeReferenceRate == 0.0f);
+    for (index = 0; index < HYD_PRESSURE_REF_DELAY_SAMPLES; ++index) {
+        assert(state.brakeDelay[index] == 140.0f);
+    }
+    printf("test_brake_engages_on_first_scan_inside_zone PASSED\n");
 }
 
 int main(void) {
@@ -642,6 +1082,18 @@ int main(void) {
     test_pressure_limit_closed_loop_settles_at_limit_and_releases();
     test_pressure_limit_and_soft_limit_take_minimum();
     test_pressure_limit_golden_sequence();
+    test_brake_off_matches_golden_sequence();
+    test_brake_disabled_when_any_condition_missing();
+    test_brake_waits_until_braking_point();
+    test_brake_handover_is_bumpless_and_seeds_delay_line();
+    test_brake_floor_zero_below_limit_and_relief_above();
+    test_brake_integral_limits();
+    test_brake_segment_end_guard();
+    test_brake_rearm_when_load_releases();
+    test_brake_reached_flag_latches_at_limit_minus_2();
+    test_brake_falls_back_when_disabled_mid_engagement();
+    test_brake_plim_change_rearms();
+    test_brake_engages_on_first_scan_inside_zone();
     test_soft_limit_extend_deceleration();
     test_soft_limit_does_not_block_retract();
     test_no_protection_when_disabled();

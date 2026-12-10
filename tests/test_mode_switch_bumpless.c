@@ -691,8 +691,9 @@ int main(void) {
      * +8: 参数 43/44（陷波、推进门槛；spec 2026-12-05）。
      * +32: 推进状态与反馈陷波（pushRate + 陷波 24 B；pushActive 主机布局 +4）。
      * +16: 压力段运动流量前馈（参数 45、份额 s、位置变化率与上一拍位置）。
-     * +8: 参数 46/47（spec 2026-12-10）。 */
-    assert(sizeof(HYD_MotionControlFB) <= 3504U);
+     * +8: 参数 46/47（spec 2026-12-10）。
+     * +80: 限压制动点交接状态（spec 2026-12-10）（状态 +76，FB 尾部 8 字节对齐 +4）。 */
+    assert(sizeof(HYD_MotionControlFB) <= 3584U);
 #endif
     printf("Running bumpless direct mode handover tests...\n");
     test_absolute_pressure_flow_cap();
