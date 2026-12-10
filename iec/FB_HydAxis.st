@@ -446,6 +446,14 @@ FUNCTION_BLOCK FB_HydAxis
               IF stHydAxisRef.rPressureMotionMinVel > 0.0 THEN
                 SetParameter(45, stHydAxisRef.rPressureMotionMinVel);
               END_IF;
+              // 速度段限压制动交接（spec 2026-12-10 §4.7）：46 制动余量 bar，47 制动前馈 Kq bar/s/rpm（0 = 用参数 37）；
+              // 0 = 不写，保持库默认关闭
+              IF stHydAxisRef.rPressureLimitBrakeBar > 0.0 THEN
+                SetParameter(46, stHydAxisRef.rPressureLimitBrakeBar);
+              END_IF;
+              IF stHydAxisRef.rPressureLimitKq > 0.0 THEN
+                SetParameter(47, stHydAxisRef.rPressureLimitKq);
+              END_IF;
               IF iMechBaseClass = 1 THEN
                 iStep := 1;
               ELSE

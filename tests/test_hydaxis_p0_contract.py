@@ -91,6 +91,13 @@ class HydAxisTimeContractTest(unittest.TestCase):
             self.assertIn(f"SetParameter({number}, stHydAxisRef.{field});", SOURCE)
             self.assertIn(f"  {field}", STRUCT_SOURCE)
 
+    def test_pressure_limit_brake_parameters_contract(self):
+        # spec 2026-12-10 §4.7：0 = 不写，保持库默认关闭
+        for number, field in ((46, "rPressureLimitBrakeBar"), (47, "rPressureLimitKq")):
+            self.assertIn(f"IF stHydAxisRef.{field} > 0.0 THEN", SOURCE)
+            self.assertIn(f"SetParameter({number}, stHydAxisRef.{field});", SOURCE)
+            self.assertIn(f"  {field}", STRUCT_SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main()
