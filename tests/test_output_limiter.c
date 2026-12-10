@@ -788,8 +788,8 @@ static void test_brake_waits_until_braking_point(void) {
 
     init_brake_input(&input);
     handover = brake_ramp_until_handover(&input, &state, &output);
-    /* 交接前每拍都未交接（P < handover），所以 handover ≥ 129.0 即 "P < 129.0 时不交接" */
-    assert(handover >= 129.0f && handover <= 129.3f);
+    /* 交接前每拍都未交接（P < handover）。P 129.0 时 room 11.0 > D 10.9，129.2 时 10.8 ≤ 10.9 */
+    assert(handover > 129.1f && handover <= 129.3f);
     assert_real_eq(state.brakeRate, 200.0f, 0.1f, "pressure rate converged to 200 bar/s");
     printf("test_brake_waits_until_braking_point PASSED (handover at %.2f bar)\n",
            (double)handover);
@@ -918,8 +918,9 @@ static void test_brake_segment_end_guard(void) {
     HYD_REAL guarded = brake_handover_pressure(30.0f, true, 0.2f);
 
     assert(normal >= 129.0f && normal <= 129.3f);
-    /* P + 200·0.2/30 + 6 < 140 ⇔ P < 132.67：推迟，且在 Plim − M = 134 之前交接 */
-    assert(guarded > 132.5f && guarded <= 134.0f);
+    /* P + 200·0.2/30 + 6 < 140 ⇔ P < 132.67：推迟到网格上的 132.8。上限 133 低于
+     * Plim − M = 134，兜底交接不会掩盖段末判断里 v·s/vs 或 M 的符号错误 */
+    assert(guarded > 132.5f && guarded <= 133.0f);
     assert(brake_handover_pressure(30.0f, false, 0.2f) == normal);
     assert(brake_handover_pressure(30.0f, true, 0.0f) == normal);
     assert(brake_handover_pressure(30.0f, true, -1.0f) == normal);
@@ -929,11 +930,14 @@ static void test_brake_segment_end_guard(void) {
            (double)guarded);
 }
 
-/* 8. 负载消失：速度链路重新被选中、参考已到 Plim、P < Plim − REARM → 回到待命 */
+/* 8. 负载消失：速度链路重新被选中、参考已到 Plim、P < Plim − REARM → 回到待命，锁存清零；
+ *    负载重新出现后第二次交接，P < Plim − 2 时对外标志不得沿用上一次的锁存 */
 static void test_brake_rearm_when_load_releases(void) {
     HYD_OutputLimiterInput input;
     HYD_OutputLimiterState state;
     HYD_OutputLimiterOutput output;
+    HYD_BOOL reengaged = false;
+    int selectedBelowReached = 0;
     int released = -1;
     int step;
 
@@ -965,7 +969,31 @@ static void test_brake_rearm_when_load_releases(void) {
         assert(output.pressureLimitReached);
     }
     assert(released >= 0);
-    printf("test_brake_rearm_when_load_releases PASSED (released after %d scans)\n", released + 1);
+
+    /* 负载重新出现：螺杆回到 30 mm/s，P 以 0.2 bar/拍从 130 爬升，进入制动区第二次交接 */
+    input.drivenVelocity = 30.0f;
+    for (step = 1; step <= 200; ++step) {
+        input.actualPressure = 130.0f + 0.2f * (HYD_REAL)step;
+        HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+        input.previousCommandFlow = output.commandFlow;
+        if (state.brakeEngaged) {
+            reengaged = true;
+        }
+        if (input.actualPressure >= 138.0f) {
+            break;
+        }
+        assert(!output.pressureLimitReached);
+        if (reengaged && output.pressureLimitActive) {
+            selectedBelowReached++;
+        }
+    }
+    assert(reengaged);
+    assert(selectedBelowReached > 0);
+    assert(input.actualPressure >= 138.0f);
+    assert(state.brakeEngaged && output.pressureLimitActive && output.pressureLimitReached);
+    printf("test_brake_rearm_when_load_releases PASSED (released after %d scans, "
+           "%d selected scans below Plim - 2 on re-engagement)\n",
+           released + 1, selectedBelowReached);
 }
 
 /* 9. 对外限压标志（§4.4 第 7 条）：被选中且交接后 P 曾到 Plim − 2 bar，锁存 */
