@@ -1055,15 +1055,31 @@ static void test_brake_falls_back_when_disabled_mid_engagement(void) {
     printf("test_brake_falls_back_when_disabled_mid_engagement PASSED\n");
 }
 
-/* 11. Review Focus 1：段内改 Plim → 回到待命，按新 Plim 重新判断制动点 */
+/* 11. Review Focus 1：段内改 Plim → 回到待命，按新 Plim 重新判断制动点；
+ *     旧 Plim 下置位的锁存随之清零，新 Plim 下 P < Plim − 2 时对外标志为假 */
 static void test_brake_plim_change_rearms(void) {
     HYD_OutputLimiterInput input;
     HYD_OutputLimiterState state;
     HYD_OutputLimiterOutput output;
+    HYD_REAL handover;
+    HYD_BOOL reengaged = false;
+    int selectedBelowReached = 0;
+    int step;
 
     init_brake_input(&input);
-    (void)brake_ramp_until_handover(&input, &state, &output);
+    handover = brake_ramp_until_handover(&input, &state, &output);
     assert(state.brakeEngaged && state.brakeLimit == 140.0f);
+
+    /* Plim 140 下继续以 0.2 bar/拍爬到 138：压力路径被选中，锁存置位 */
+    for (step = 1; step <= 100; ++step) {
+        input.actualPressure = handover + 0.2f * (HYD_REAL)step;
+        HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+        if (input.actualPressure >= 138.0f) {
+            break;
+        }
+    }
+    assert(input.actualPressure >= 138.0f);
+    assert(state.brakeEngaged && output.pressureLimitActive && output.pressureLimitReached);
 
     input.effectiveMaxPressure = 160.0f;
     input.actualPressure = 120.0f;
@@ -1071,7 +1087,30 @@ static void test_brake_plim_change_rearms(void) {
     assert(!state.brakeEngaged);
     assert(!output.pressureLimitActive && !output.pressureLimitReached);
     assert(output.commandFlow == 50.0f);
-    printf("test_brake_plim_change_rearms PASSED\n");
+
+    /* P 以 0.2 bar/拍从 120 爬回新的制动区（Plim 160），第二次交接 */
+    input.previousCommandFlow = output.commandFlow;
+    for (step = 1; step <= 300; ++step) {
+        input.actualPressure = 120.0f + 0.2f * (HYD_REAL)step;
+        HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+        input.previousCommandFlow = output.commandFlow;
+        if (state.brakeEngaged) {
+            reengaged = true;
+        }
+        if (input.actualPressure >= 158.0f) {
+            break;
+        }
+        assert(!output.pressureLimitReached);
+        if (reengaged && output.pressureLimitActive) {
+            selectedBelowReached++;
+        }
+    }
+    assert(reengaged && state.brakeLimit == 160.0f);
+    assert(selectedBelowReached > 0);
+    assert(input.actualPressure >= 158.0f);
+    assert(state.brakeEngaged && output.pressureLimitActive && output.pressureLimitReached);
+    printf("test_brake_plim_change_rearms PASSED "
+           "(%d selected scans below new Plim - 2 on re-engagement)\n", selectedBelowReached);
 }
 
 /* 12. Review Focus 4：段开始已高于 Plim → 第一拍交接，v = 0，延迟线全为 min(P, Plim) */
