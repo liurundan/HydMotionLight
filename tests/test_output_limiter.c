@@ -1,6 +1,7 @@
 #include "output_limiter.h"
 #include <assert.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -480,6 +481,153 @@ static void test_pressure_limit_and_soft_limit_take_minimum(void) {
     printf("test_pressure_limit_and_soft_limit_take_minimum PASSED\n");
 }
 
+/* ============================================================================
+ * 现版本限压器金标准（spec 2026-12-10 §6：参数 46 = 0 时与现版本逐拍一致）
+ * ----------------------------------------------------------------------------
+ * 积分对象同 test_pressure_limit_closed_loop_settles_at_limit_and_releases：
+ * dP/dt = Kq_f·(Q − P/R_f)，Kq_f 64，R_f 104，执行流量滞后一拍，初始 60 bar，
+ * init_pressure_limit_input 默认增益。共 3000 拍：
+ *   0–99       Q_v 由 0 斜坡升到 50，之后保持：压力在流量上升中到达 Plim，PI 接管，
+ *              深度超调使输出触底 0、积分夹 0，随后回落稳在 140
+ *   600 起     Q_v 降到 10（堵转），PI 继续稳在 140
+ *   1800 起    压力按 0.2 bar/拍降到 100 并保持（负载下降），释放回速度链路
+ *   2400–2599  软限位 strokeMm 100、band 5、位置 98、EXTEND：Q_v × 0.4，软限位胜出
+ *   2700–2799  protectionAction = DERATE（默认比例 0.5）
+ * 压力反馈叠加 ±0.3 bar 的 LCG 噪声（固定种子）。每拍对输出做 FNV-1a 32 位哈希。
+ * 哈希在改动前的限压器上测得。
+ * ============================================================================ */
+#define HYD_LIMITER_GOLDEN_HASH 0xaf2daa49u
+
+/* 场景覆盖计数，每次 run_golden_sequence 开始时清零 */
+typedef struct {
+    int takeover;        /* pressureLimitActive 上升沿 */
+    int integralAtZero;  /* 选中且积分夹在 0 */
+    int release;         /* pressureLimitActive 下降沿 */
+    int softLimitWins;   /* softLimitActive 为真 */
+    int derate;          /* DERATE 期间 derated 为真 */
+} HYD_GoldenCoverage;
+
+static HYD_GoldenCoverage g_goldenCoverage;
+
+/* Numerical Recipes 32 位 LCG，取高 24 位映射到 [−0.3, 0.3) bar */
+static HYD_REAL golden_noise(uint32_t* seed) {
+    *seed = *seed * 1664525u + 1013904223u;
+    return ((HYD_REAL)(*seed >> 8) / 16777216.0f * 2.0f - 1.0f) * 0.3f;
+}
+
+/* 本拍记录：commandFlow、pumpSpeed 的字节，三个标志各 1 字节，(int)diagnosticCode 的字节 */
+static uint32_t golden_hash_scan(uint32_t hash, const HYD_OutputLimiterOutput* output) {
+    unsigned char record[2u * sizeof(HYD_REAL) + 3u + sizeof(int)];
+    unsigned char* flags = &record[2u * sizeof(HYD_REAL)];
+    int code = (int)output->diagnosticCode;
+    size_t i;
+
+    memcpy(&record[0], &output->commandFlow, sizeof(HYD_REAL));
+    memcpy(&record[sizeof(HYD_REAL)], &output->pumpSpeed, sizeof(HYD_REAL));
+    flags[0] = output->pressureLimitActive ? 1u : 0u;
+    flags[1] = output->softLimitActive ? 1u : 0u;
+    flags[2] = output->derated ? 1u : 0u;
+    memcpy(&flags[3], &code, sizeof(code));
+    for (i = 0; i < sizeof(record); ++i) {
+        hash ^= record[i];
+        hash *= 16777619u;  /* FNV-1a 32 位素数 */
+    }
+    return hash;
+}
+
+/* fill 非空时每拍在组装完输入后、执行限压器前调用一次 */
+static uint32_t run_golden_sequence(void (*fill)(HYD_OutputLimiterInput*)) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+    HYD_OutputLimiterOutput output;
+    HYD_REAL pressure = 60.0f;
+    HYD_REAL applied = 0.0f;
+    HYD_BOOL wasActive = false;
+    uint32_t seed = 20261210u;
+    uint32_t hash = 2166136261u;  /* FNV-1a 32 位偏移基 */
+    int step;
+
+    memset(&g_goldenCoverage, 0, sizeof(g_goldenCoverage));
+    HYD_OutputLimiter_ResetState(&state);
+
+    for (step = 0; step < 3000; ++step) {
+        HYD_REAL velocityFlow = (step < 100) ? 0.5f * (HYD_REAL)step : 50.0f;
+
+        if (step >= 600) {
+            velocityFlow = 10.0f;
+        }
+        if (step >= 1800) {
+            pressure = (pressure - 0.2f > 100.0f) ? pressure - 0.2f : 100.0f;
+        }
+
+        init_pressure_limit_input(&input);
+        input.requestedFlow = velocityFlow;
+        input.requestedPumpSpeed = velocityFlow * input.flowToPumpSpeedGain;
+        input.previousCommandFlow = applied;
+        input.actualPressure = pressure + golden_noise(&seed);
+        input.currentTime = 1.0f + 0.001f * (HYD_REAL)step;
+        if (step >= 2400 && step < 2600) {
+            input.actualPosition = 98.0f;
+            input.strokeMm = 100.0f;
+            input.softLimitBandMm = 5.0f;
+            input.direction = HYD_DIRECTION_EXTEND;
+        }
+        if (step >= 2700 && step < 2800) {
+            input.protectionAction = HYD_PROTECTION_ACTION_DERATE;
+        }
+        if (fill != NULL) {
+            fill(&input);
+        }
+
+        HYD_OutputLimiter_ExecuteWithProtection(&input, &state, &output);
+        hash = golden_hash_scan(hash, &output);
+
+        if (output.pressureLimitActive && !wasActive) {
+            g_goldenCoverage.takeover++;
+        }
+        if (!output.pressureLimitActive && wasActive) {
+            g_goldenCoverage.release++;
+        }
+        if (output.pressureLimitActive && state.pressureLimitIntegral == 0.0f) {
+            g_goldenCoverage.integralAtZero++;
+        }
+        if (output.softLimitActive) {
+            g_goldenCoverage.softLimitWins++;
+        }
+        if (output.derated && input.protectionAction == HYD_PROTECTION_ACTION_DERATE) {
+            g_goldenCoverage.derate++;
+        }
+        wasActive = output.pressureLimitActive;
+
+        /* 1800 拍前压力由积分对象给出（用上一拍执行流量）；之后由负载下降规定 */
+        if (step < 1800) {
+            pressure += 64.0f * (applied - pressure / 104.0f) * 0.001f;
+        }
+        applied = output.commandFlow;
+    }
+    return hash;
+}
+
+static void test_pressure_limit_golden_sequence(void) {
+    uint32_t hash = run_golden_sequence(NULL);
+
+    printf("golden hash 0x%08x\n", (unsigned int)hash);
+    fflush(stdout);  /* 哈希不符时 assert 中止前也能看到实测值 */
+    assert(g_goldenCoverage.takeover > 0);
+    assert(g_goldenCoverage.integralAtZero > 0);
+    assert(g_goldenCoverage.release > 0);
+    assert(g_goldenCoverage.softLimitWins > 0);
+    assert(g_goldenCoverage.derate > 0);
+#if HYD_REAL_PRECISION_FLOAT
+    assert(run_golden_sequence(NULL) == HYD_LIMITER_GOLDEN_HASH);
+#endif
+    printf("test_pressure_limit_golden_sequence PASSED "
+           "(takeover %d, integral at 0 %d, release %d, soft limit %d, derate %d)\n",
+           g_goldenCoverage.takeover, g_goldenCoverage.integralAtZero,
+           g_goldenCoverage.release, g_goldenCoverage.softLimitWins,
+           g_goldenCoverage.derate);
+}
+
 int main(void) {
     test_derate_halves_flow_and_speed();
     test_no_derate_preserves_outputs();
@@ -493,6 +641,7 @@ int main(void) {
     test_pressure_limit_uses_configured_gains();
     test_pressure_limit_closed_loop_settles_at_limit_and_releases();
     test_pressure_limit_and_soft_limit_take_minimum();
+    test_pressure_limit_golden_sequence();
     test_soft_limit_extend_deceleration();
     test_soft_limit_does_not_block_retract();
     test_no_protection_when_disabled();
