@@ -1135,6 +1135,55 @@ static void test_brake_engages_on_first_scan_inside_zone(void) {
     printf("test_brake_engages_on_first_scan_inside_zone PASSED\n");
 }
 
+/* 13. 抗饱和冻结（§4.4 第 6 条）：P ≤ Plim（lo = 0）、e < 0 且未截断流量 ≤ 0 时积分不动；
+ * 对照：e > 0 时积分照常积分。首拍 P 134.5 交接（v = 0，vs = 0）：
+ * 积分预置 0 − 134.5/(3.8·20) = −1.770，r_d = 134.5，base ≈ 2.94 + 1.77 = 4.71。
+ * 第二拍 P 139.9：e = −5.4，Q = 4.71 + 5·(−5.4) − 1.77 < 0 → 冻结；
+ * 若不冻结，积分 += 2.2·(−5.4)·0.001 = −0.012，仍高于 −base，不被下限截回。 */
+static HYD_REAL brake_integral_after_second_scan(HYD_REAL pressure,
+                                                 HYD_REAL* before,
+                                                 HYD_OutputLimiterOutput* output) {
+    HYD_OutputLimiterInput input;
+    HYD_OutputLimiterState state;
+
+    init_brake_input(&input);
+    input.drivenVelocity = 0.0f;
+    input.previousCommandFlow = 0.0f;
+    input.pressureLimitKp = 5.0f;
+    HYD_OutputLimiter_ResetState(&state);
+
+    input.actualPressure = 134.5f;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, output);
+    assert(state.brakeEngaged);
+    assert_real_eq(state.pressureLimitIntegral, -134.5f / (3.8f * 20.0f), 1e-4f,
+                   "integral seeded at handover");
+    *before = state.pressureLimitIntegral;
+
+    input.actualPressure = pressure;
+    HYD_OutputLimiter_ExecuteWithProtection(&input, &state, output);
+    assert(state.brakeEngaged);
+    assert(output->pressureLimitActive);
+    return state.pressureLimitIntegral;
+}
+
+static void test_brake_integral_freezes_at_floor_when_error_negative(void) {
+    HYD_OutputLimiterOutput output;
+    HYD_REAL before;
+    HYD_REAL after;
+
+    /* e < 0、Q ≤ lo = 0：输出触底 0，积分不变 */
+    after = brake_integral_after_second_scan(139.9f, &before, &output);
+    assert(output.commandFlow == 0.0f);
+    assert(after == before);
+
+    /* 对照 e > 0（P 134.0 < r_d 134.5）：积分增加 Ki·e·dt = 2.2·0.5·0.001 */
+    after = brake_integral_after_second_scan(134.0f, &before, &output);
+    assert(output.commandFlow > 0.0f);
+    assert(after > before);
+    assert_real_eq(after - before, 2.2f * 0.5f * 0.001f, 1e-5f, "integral steps by Ki*e*dt");
+    printf("test_brake_integral_freezes_at_floor_when_error_negative PASSED\n");
+}
+
 int main(void) {
     test_derate_halves_flow_and_speed();
     test_no_derate_preserves_outputs();
@@ -1161,6 +1210,7 @@ int main(void) {
     test_brake_falls_back_when_disabled_mid_engagement();
     test_brake_plim_change_rearms();
     test_brake_engages_on_first_scan_inside_zone();
+    test_brake_integral_freezes_at_floor_when_error_negative();
     test_soft_limit_extend_deceleration();
     test_soft_limit_does_not_block_retract();
     test_no_protection_when_disabled();

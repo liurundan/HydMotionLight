@@ -253,7 +253,9 @@ static void HYD_OutputLimiter_ResolveBrakeTuning(
  * 待命：输出 Q_v，只更新 Ṗ、vs 滤波；Plim − P ≤ D(v) = v·Td + v²/(2·DECEL) + M
  *       且未被段末判断（§4.5）推迟时交接。
  * 交接：参考 r 超前 Td 起步，延迟线沿实测斜率预置（最旧一格 min(P, Plim)），
- *       积分按上一拍实际执行流量无扰接续。
+ *       积分按上一拍实际执行流量无扰接续（仅交接拍无扰：预置积分大于 Qhold 时
+ *       ——ACT_VELOCITY 未接或符号接反——下一拍被截到 Qhold，流量台阶降到
+ *       保压流量附近，见 spec §4.7）。
  * 交接后（§4.4）：参考按 DECEL 制动到 Plim；
  *       Q = ṙ/(Kq·G) + r/(ksys·G) + Kv·vs + Kp·(r_d − P) + I，与 Q_v 取小；
  *       下限 P > Plim 时 minFlow（反转卸压），否则 0；积分限在 [−base, Qhold]。

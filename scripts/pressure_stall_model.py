@@ -339,6 +339,8 @@ def validate(pj, data_dir):
         rec = load(pj, tag, data_dir)
         s = rec["s4"]
         fn = lambda plim, q_prev: LimiterPI(kp, ki, plim, 1700.0 / G, q_prev=q_prev)
+        # validate.py 用的是 run；这里用 run3 输出相同：LimiterPI 不用 vscrew，
+        # 且这组增益下指令不过零，run3 的过零换向限速不动作。
         o = run3(rec, fn, base, ms=1500)
         P, C = o["P"], o["C"]
         Pr, Cr = rec["P"][s:s + 1500], rec["cmd"][s:s + 1500]
@@ -401,6 +403,8 @@ def replay(pj, data_dir, margin=6.0, kq=0.85, decel=8000.0, kp=0.3, ki=2.2, td_n
                 e = ref - P[k]
                 q = base + kp * e + I
                 lo = -300.0 / G if P[k] > plim else 0.0
+                # 下面两处 Qhold 截断同已实施设计（spec §4.4），replay_k1.py 没有；
+                # 输出仍相同：1210 录波中限压器交接后从未重新放开到速度链路。
                 if q < cmd[k]:
                     if first_sel is None:
                         first_sel = k

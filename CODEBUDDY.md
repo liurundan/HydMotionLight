@@ -67,7 +67,7 @@ The test layout mirrors the module split and is now wired into CTest end to end.
 
 `src/motion_interface.c` and `include/motion_interface.h` form the bridge between IEC61131-3 PLC programs and the core `HYD_MotionControlFB`. This layer provides standard PLCopen function blocks that PLC code calls directly.
 
-**FB instance pool**: `HYD_MotionControlFB_inst[HYD_MAX_AXIS_MOTION]` (max 20 axes, configured in `hyd_config.h`). Instances are allocated on first use via `allocMotionControlFB()` and accessed by AXISINDEX.
+**FB instance pool**: `HYD_MotionControlFB_inst[HYD_MAX_AXIS_MOTION]` (max 16 axes, configured in `hyd_config.h`). Instances are allocated on first use via `allocMotionControlFB()` and accessed by AXISINDEX.
 
 **PLCopen function blocks defined in `motion_interface.h`**:
 

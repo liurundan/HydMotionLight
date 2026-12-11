@@ -7,7 +7,8 @@
  *   P += Kq(P)·(n − A·6e-5·v·G − P/ksys)·h，s += v·h；
  * - Kq 表取自 sim.py 的 KQ_P / KQ_T（19 点线性插值），乘 kqScale；
  * - 反馈：压力 MA3；速度晚 4 拍、带方向符号；位置无延迟。
- * 原型结果（同一控制器）：nominal 超调 1.09 bar、稳定 707 ms；Kq×0.85 4.59 bar；
+ * 原型结果（同一控制器，原型加速 50 ms）：nominal 超调 1.09 bar、稳定 707 ms
+ * （本 C 测试加速被库钳到 100 ms，稳定 733 ms）；Kq×0.85 4.59 bar；
  * 熔体 k×0.5 1.67 bar；ksys 3.5 1.06 bar；旧 PI 56.9 bar。 */
 #include <assert.h>
 #include <math.h>
