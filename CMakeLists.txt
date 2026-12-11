@@ -41,6 +41,15 @@ target_link_libraries(test_motion_planner_time_ramp PRIVATE HydroMotionLib)
 add_executable(test_motion_time_contract tests/test_motion_time_contract.c)
 target_link_libraries(test_motion_time_contract PRIVATE HydroMotionLib)
 
+add_executable(test_stop_decel_scaling tests/test_stop_decel_scaling.c)
+target_link_libraries(test_stop_decel_scaling PRIVATE HydroMotionLib)
+
+add_executable(test_stop_decel_1208_replay tests/test_stop_decel_1208_replay.c)
+target_link_libraries(test_stop_decel_1208_replay PRIVATE HydroMotionLib)
+
+add_executable(test_stop_abort_takeover tests/test_stop_abort_takeover.c)
+target_link_libraries(test_stop_abort_takeover PRIVATE HydroMotionLib)
+
 add_executable(test_recipe_validator tests/test_recipe_validator.c)
 target_link_libraries(test_recipe_validator PRIVATE HydroMotionLib)
 
@@ -49,6 +58,15 @@ target_link_libraries(test_pressure_controller PRIVATE HydroMotionLib)
 
 add_executable(test_pressure_ramp_time tests/test_pressure_ramp_time.c)
 target_link_libraries(test_pressure_ramp_time PRIVATE HydroMotionLib)
+
+add_executable(test_pressure_ripple_comp tests/test_pressure_ripple_comp.c)
+target_link_libraries(test_pressure_ripple_comp PRIVATE HydroMotionLib)
+
+add_executable(test_pressure_2dof_closed_loop tests/test_pressure_2dof_closed_loop.c)
+target_link_libraries(test_pressure_2dof_closed_loop PRIVATE HydroMotionLib)
+
+add_executable(test_pressure_zero_dump tests/test_pressure_zero_dump.c)
+target_link_libraries(test_pressure_zero_dump PRIVATE HydroMotionLib)
 
 add_executable(test_pump_converter tests/test_pump_converter.c)
 target_link_libraries(test_pump_converter PRIVATE HydroMotionLib)
@@ -146,6 +164,9 @@ add_executable(test_movecontinuousabsolute_integration
                tests/test_movecontinuousabsolute_integration.c)
 target_link_libraries(test_movecontinuousabsolute_integration PRIVATE HydroMotionLib)
 
+add_executable(test_command_ownership tests/test_command_ownership.c)
+target_link_libraries(test_command_ownership PRIVATE HydroMotionLib)
+
 add_executable(test_movecontinuousabsolute_external_sim_integration
                tests/test_movecontinuousabsolute_external_sim_integration.c)
 target_link_libraries(test_movecontinuousabsolute_external_sim_integration
@@ -158,8 +179,35 @@ target_link_libraries(test_moveabsolute_stop_integration PRIVATE HydroMotionLib)
 add_executable(test_stop_immediate_done tests/test_stop_immediate_done.c)
 target_link_libraries(test_stop_immediate_done PRIVATE HydroMotionLib)
 
+add_executable(test_pressure_stop_output tests/test_pressure_stop_output.c)
+target_link_libraries(test_pressure_stop_output PRIVATE HydroMotionLib)
+
 add_executable(test_ramp_controller tests/test_ramp_controller.c)
 target_link_libraries(test_ramp_controller PRIVATE HydroMotionLib)
+
+# Host guard for the STM32 .motionAlgoSection (spec 2026-12-05 §5): headers only,
+# minimum-size enums like the ARM target; not linked to HydroMotionLib.
+add_executable(test_fb_pool_budget tests/test_fb_pool_budget.c)
+target_include_directories(test_fb_pool_budget PRIVATE ${HYDRO_INCLUDE_DIRS})
+target_compile_options(test_fb_pool_budget PRIVATE -fshort-enums)
+
+add_executable(test_notch_filter tests/test_notch_filter.c)
+target_link_libraries(test_notch_filter PRIVATE HydroMotionLib)
+
+add_executable(test_pressure_push_closed_loop tests/test_pressure_push_closed_loop.c)
+target_link_libraries(test_pressure_push_closed_loop PRIVATE HydroMotionLib)
+
+add_executable(test_pressure_motion_feed tests/test_pressure_motion_feed.c)
+target_link_libraries(test_pressure_motion_feed PRIVATE HydroMotionLib)
+
+add_executable(test_pressure_motion_feed_closed_loop tests/test_pressure_motion_feed_closed_loop.c)
+target_link_libraries(test_pressure_motion_feed_closed_loop PRIVATE HydroMotionLib)
+
+add_executable(test_pressure_limit_brake_closed_loop tests/test_pressure_limit_brake_closed_loop.c)
+target_link_libraries(test_pressure_limit_brake_closed_loop PRIVATE HydroMotionLib m)
+
+add_executable(test_pressure_hold_feedforward tests/test_pressure_hold_feedforward.c)
+target_link_libraries(test_pressure_hold_feedforward PRIVATE HydroMotionLib)
 
 add_executable(test_fault_recovery tests/test_fault_recovery.c)
 target_link_libraries(test_fault_recovery PRIVATE HydroMotionLib)
@@ -236,12 +284,23 @@ target_link_libraries(benchmark_performance PRIVATE HydroMotionLib)
 # performance benchmarks should be run in a separate, non-blocking CI job
 # to avoid flakiness in the main test suite.
 
+add_executable(pressure_replay tests/pressure_replay.c)
+target_link_libraries(pressure_replay PRIVATE HydroMotionLib)
+# pressure_replay is an offline tool (VOFA recording -> IEC chain -> PUMP_SPEED),
+# intentionally NOT registered with add_test(). See docs/2026-11-30-inject-pressure-pi-tuning.md.
+
 enable_testing()
 add_test(NAME test_motion_planner_time_ramp COMMAND test_motion_planner_time_ramp)
 add_test(NAME test_motion_time_contract COMMAND test_motion_time_contract)
+add_test(NAME test_stop_decel_scaling COMMAND test_stop_decel_scaling)
+add_test(NAME test_stop_decel_1208_replay COMMAND test_stop_decel_1208_replay)
+add_test(NAME test_stop_abort_takeover COMMAND test_stop_abort_takeover)
 add_test(NAME test_recipe_validator COMMAND test_recipe_validator)
 add_test(NAME test_pressure_controller COMMAND test_pressure_controller)
 add_test(NAME test_pressure_ramp_time COMMAND test_pressure_ramp_time)
+add_test(NAME test_pressure_ripple_comp COMMAND test_pressure_ripple_comp)
+add_test(NAME test_pressure_2dof_closed_loop COMMAND test_pressure_2dof_closed_loop)
+add_test(NAME test_pressure_zero_dump COMMAND test_pressure_zero_dump)
 add_test(NAME test_pump_converter COMMAND test_pump_converter)
 add_test(NAME test_output_limiter COMMAND test_output_limiter)
 add_test(NAME test_velocity_controller COMMAND test_velocity_controller)
@@ -273,11 +332,20 @@ add_test(NAME test_movevelocity_stop_reverse_restart
          COMMAND test_movevelocity_stop_reverse_restart)
 add_test(NAME test_movecontinuousabsolute_integration
          COMMAND test_movecontinuousabsolute_integration)
+add_test(NAME test_command_ownership COMMAND test_command_ownership)
 add_test(NAME test_movecontinuousabsolute_external_sim_integration
          COMMAND test_movecontinuousabsolute_external_sim_integration)
 add_test(NAME test_moveabsolute_stop_integration COMMAND test_moveabsolute_stop_integration)
 add_test(NAME test_stop_immediate_done COMMAND test_stop_immediate_done)
+add_test(NAME test_pressure_stop_output COMMAND test_pressure_stop_output)
 add_test(NAME test_ramp_controller_detailed COMMAND test_ramp_controller)
+add_test(NAME test_fb_pool_budget COMMAND test_fb_pool_budget)
+add_test(NAME test_notch_filter COMMAND test_notch_filter)
+add_test(NAME test_pressure_push_closed_loop COMMAND test_pressure_push_closed_loop)
+add_test(NAME test_pressure_motion_feed COMMAND test_pressure_motion_feed)
+add_test(NAME test_pressure_motion_feed_closed_loop COMMAND test_pressure_motion_feed_closed_loop)
+add_test(NAME test_pressure_limit_brake_closed_loop COMMAND test_pressure_limit_brake_closed_loop)
+add_test(NAME test_pressure_hold_feedforward COMMAND test_pressure_hold_feedforward)
 add_test(NAME test_fault_recovery
          COMMAND test_fault_recovery
          WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -320,6 +388,32 @@ add_test(NAME test_hydro_sim_interface_consistency
 add_test(NAME test_hydaxis_p0_contract
          COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
                  python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hydaxis_p0_contract.py)
+
+# The offline PLC test compiles for and runs on the host.
+find_program(MATIEC_IEC2C NAMES iec2c NO_CMAKE_FIND_ROOT_PATH)
+if(MATIEC_IEC2C)
+    get_filename_component(_matiec_bin "${MATIEC_IEC2C}" DIRECTORY)
+    find_path(MATIEC_LIB NAMES ieclib.txt
+              HINTS ENV MATIEC_LIB "${_matiec_bin}/lib" "${_matiec_bin}/../lib"
+                    "${_matiec_bin}/../share/matiec" "${_matiec_bin}/../share/matiec/lib"
+              NO_CMAKE_FIND_ROOT_PATH)
+    find_program(MATIEC_CC NAMES cc gcc clang NO_CMAKE_FIND_ROOT_PATH)
+    if(MATIEC_CC AND MATIEC_LIB AND EXISTS "${MATIEC_LIB}/C/iec_std_lib.h")
+        add_test(NAME test_hydaxis_segment_stopped_scans
+                 COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/iec/run_hydaxis_segment_stopped.py
+                         --iec2c "${MATIEC_IEC2C}" --matiec-lib "${MATIEC_LIB}" --cc "${MATIEC_CC}")
+        # unixgcc uses the host compiler but sets CMAKE_SYSTEM_NAME explicitly.
+        if(NOT CMAKE_CROSSCOMPILING OR
+           (CMAKE_TOOLCHAIN_FILE STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/cmake/unixgcc_toolchain.cmake" AND
+            CMAKE_SYSTEM_NAME STREQUAL CMAKE_HOST_SYSTEM_NAME AND
+            CMAKE_SYSTEM_PROCESSOR STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR))
+            add_test(NAME test_hydaxis_real_core
+                     COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/iec/real_core/run_hydaxis_real_core.py
+                             --iec2c "${MATIEC_IEC2C}" --matiec-lib "${MATIEC_LIB}" --cc "${MATIEC_CC}"
+                             --core-library "$<TARGET_FILE:HydroMotionLib>")
+        endif()
+    endif()
+endif()
 
 add_test(NAME test_negative_flow COMMAND test_negative_flow)
 add_test(NAME test_toggle_kinematics COMMAND test_toggle_kinematics)

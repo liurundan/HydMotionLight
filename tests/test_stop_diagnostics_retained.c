@@ -254,7 +254,86 @@ static void test_stop_branch_detects_timeout_with_zero_planned_velocity(void) {
     printf("test_stop_branch_detects_timeout_with_zero_planned_velocity PASSED\n");
 }
 
+/* Recipe pressure Stop uses the same zero request as the IEC pressure FB.
+ * Keep velocity nonzero throughout so only the injected fault ends Stop. */
+static void test_recipe_pressure_stop_fault(HYD_DiagnosticCode expected) {
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment segment = {0};
+    HYD_MotionControlFB_Init(&fb);
+    fb.USE_RECIPE = true;
+    fb.AXIS_REF.position = 50.0f;
+    fb.AXIS_REF.velocity = 75.0f;
+    fb.AXIS_REF.pressure = 18.8f;
+    fb.cylinderConfig.strokeMm = 100.0f;
+    fb.cylinderConfig.softLimitBandMm = 5.0f;
+    segment.segmentType = HYD_SEGMENT_TYPE_HOLDING;
+    segment.mode = HYD_MODE_PRESSURE_CLOSED_LOOP;
+    segment.endCondition = HYD_END_MANUAL;
+    segment.direction = HYD_DIRECTION_EXTEND;
+    segment.pressureController = HYD_PRESSURE_CONTROLLER_RBF_PID;
+    segment.maxFlow = 30.0f;
+    segment.pressureRampRate = 20.0f;
+    segment.pressureTolerance = 0.2f;
+    segment.pressureCeiling = 60.0f;
+    segment.pressureCeilingTolerance = 0.2f;
+    segment.pressureCeilingPositionStart = 40.0f;
+    segment.pressureCeilingPositionEnd = 60.0f;
+    assert(HYD_MotionControlFB_LoadRecipe(&fb, &segment, 1));
+    assert(HYD_MotionControlFB_StartSegment(&fb, 0, 0.0f));
+    for (int i = 0; i <= 20; ++i) {
+        fb.AXIS_REF.timestamp = i * 0.001f;
+        HYD_MotionControlFB_Cycle(&fb);
+    }
+    assert(fb._activeSegmentSource == HYD_SEGMENT_SOURCE_RECIPE && fb.PUMP_SPEED < 0.0f);
+    assert(HYD_MotionControlFB_Stop(&fb, fb.AXIS_REF.timestamp, 100.0f));
+    HYD_MotionControlFB_Cycle(&fb);
+    assert(fb._isStopping && fb.PUMP_SPEED == 0.0f && fb._lastCommandedFlow == 0.0f);
+
+    /* Pressure holds have no segment timeout. The Stop watchdog uses its
+     * 30 s hydraulic settling floor for a 100 ms Stop. */
+    for (int i = 1; i <= 30020 && !fb.STATE.faultActive; ++i) {
+        fb.AXIS_REF.timestamp = (20 + i) * 0.001f;
+        switch (expected) {
+            case HYD_DIAG_CODE_TIMESTAMP_ROLLBACK:
+                if (i == 5) {
+                    fb.AXIS_REF.timestamp -= 0.002f;
+                }
+                break;
+            case HYD_DIAG_CODE_SENSOR_FAULT:
+                fb.AXIS_REF.velocity = NAN;
+                break;
+            case HYD_DIAG_CODE_PRESSURE_CEILING_VIOLATED:
+                fb.AXIS_REF.pressure = 68.0f;
+                break;
+            case HYD_DIAG_CODE_SOFT_LIMIT_VIOLATED:
+                fb.AXIS_REF.position = 100.0f;
+                break;
+            case HYD_DIAG_CODE_TIMEOUT:
+                break;
+            default:
+                assert(0);
+        }
+        HYD_MotionControlFB_Cycle(&fb);
+        if (expected == HYD_DIAG_CODE_TIMEOUT && i < 30000) {
+            assert(!fb.STATE.faultActive);
+        }
+        assert(fb.PUMP_SPEED == 0.0f && fb.STATE.plannedFlow == 0.0f);
+        assert(!fb.DIAGNOSTIC.overPressure && !fb.DIAGNOSTIC.underPressure);
+    }
+    assert(fb.FB_STATE == HYD_FB_STATE_FAULT && fb.STATE.faultActive);
+    assert(fb.DIAGNOSTIC.code == expected && fb.LAST_FAULT_SNAPSHOT.valid);
+    assert(fb.LAST_FAULT_SNAPSHOT.diagnostic.code == expected);
+    if (expected == HYD_DIAG_CODE_PRESSURE_CEILING_VIOLATED) {
+        assert(fb.LAST_FAULT_SNAPSHOT.diagnostic.pressureCeilingViolated);
+    }
+}
+
 int main(void) {
+    test_recipe_pressure_stop_fault(HYD_DIAG_CODE_TIMESTAMP_ROLLBACK);
+    test_recipe_pressure_stop_fault(HYD_DIAG_CODE_SENSOR_FAULT);
+    test_recipe_pressure_stop_fault(HYD_DIAG_CODE_TIMEOUT);
+    test_recipe_pressure_stop_fault(HYD_DIAG_CODE_PRESSURE_CEILING_VIOLATED);
+    test_recipe_pressure_stop_fault(HYD_DIAG_CODE_SOFT_LIMIT_VIOLATED);
     test_stop_branch_detects_timestamp_rollback();
     test_normal_stop_does_not_false_alarm();
     test_natural_stop_settling_does_not_false_alarm();

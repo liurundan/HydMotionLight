@@ -1,0 +1,20 @@
+{
+  "name": "inject-load-1210 (injection axis, screw on melt, segment 4 stall)",
+  "note": "docs/superpowers/specs/2026-12-10-inject-stall-pressure-limit-brake-design.md §2, §3.1; pressure_loop_sim.py stall",
+  "KQ_P": [5, 15, 25, 35, 45, 55, 65, 75, 85, 95, 105, 115, 125, 135, 145, 155, 165, 175, 200],
+  "KQ_T": [0.10, 0.24, 0.56, 0.71, 0.81, 0.86, 0.86, 0.88, 0.92, 0.95, 0.98, 0.99, 1.01, 1.03, 1.06, 1.10, 1.13, 1.22, 1.30],
+  "ksys": 3.8,
+  "dead": 5,
+  "tau": 1.0,
+  "acc": 30000.0,
+  "res_fp": 65.2,
+  "res_zp": 0.047,
+  "res_fz": 30.6,
+  "area": 17140.0,
+  "c_back": 60.0,
+  "p_stick": 15.0,
+  "recordings": {
+    "L": {"csv": "vofa_waveform_20261210_091801_kp0.3ki2.2.csv", "s4": 2036, "p0": 1050.3, "k": 12.92, "c": 0.700},
+    "H": {"csv": "vofa_waveform_20261210_092331_kp0.6ki4.0.csv", "s4": 2056, "p0": 1022.3, "k": 12.37, "c": 0.894}
+  }
+}

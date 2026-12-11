@@ -5,6 +5,7 @@
 
 #include "../include/ramp_controller.h"
 #include "../include/common_types.h"
+#include <assert.h>
 #include <stdio.h>
 #include <math.h>
 
@@ -237,6 +238,257 @@ void test_zero_ramp_rate(void) {
     }
 }
 
+/* ===================== Profiled reference (spec 2026-11-23 §4.2, T1) ===================== */
+
+typedef struct {
+    HYD_REAL maxRef;
+    HYD_REAL minRef;
+    HYD_REAL maxAbsRate;
+    HYD_REAL maxAbsRateStep;
+    int arrivalStep; /* first step with ref == target and rate == 0, -1 if never */
+} ProfileRun;
+
+static const HYD_RampProfileLimits kProfileLimits = {600.0f, 300.0f, 0.12f};
+
+static void run_profile(HYD_RampController* controller, HYD_REAL target, HYD_REAL rampMs,
+                        const HYD_RampProfileLimits* limits, int steps, ProfileRun* run) {
+    HYD_RampControllerInput input;
+    HYD_RampControllerOutput output;
+    HYD_REAL previousRate = controller->profileRate;
+    int k;
+
+    run->maxRef = controller->rampedPressure;
+    run->minRef = controller->rampedPressure;
+    run->maxAbsRate = 0.0f;
+    run->maxAbsRateStep = 0.0f;
+    run->arrivalStep = -1;
+    input.targetPressure = target;
+    input.rampRate = rampMs;
+    for (k = 1; k <= steps; ++k) {
+        input.currentTime = controller->lastTimestamp + 0.001f;
+        HYD_RampController_ExecuteProfiledWithDt(controller, &input, limits, 0.001f, &output);
+        if (output.rampedPressure > run->maxRef) run->maxRef = output.rampedPressure;
+        if (output.rampedPressure < run->minRef) run->minRef = output.rampedPressure;
+        if (fabs(output.rampedPressureRate) > run->maxAbsRate) {
+            run->maxAbsRate = (HYD_REAL)fabs(output.rampedPressureRate);
+        }
+        if (fabs(output.rampedPressureRate - previousRate) > run->maxAbsRateStep) {
+            run->maxAbsRateStep = (HYD_REAL)fabs(output.rampedPressureRate - previousRate);
+        }
+        previousRate = output.rampedPressureRate;
+        if (run->arrivalStep < 0 && output.rampedPressure == target &&
+            output.rampedPressureRate == 0.0f) {
+            run->arrivalStep = k;
+        }
+    }
+}
+
+static void test_profile_rise_is_bounded_and_lands_exactly(void) {
+    HYD_RampController controller;
+    ProfileRun run;
+    /* a = 600 / 0.12 = 5000 bar/s^2: accelerate 120 ms (36 bar), cruise
+     * 28 bar at 600 bar/s (47 ms), brake 120 ms (36 bar) -> about 287 ms. */
+    HYD_RampController_Init(&controller, 0.0f, 0.0f);
+    run_profile(&controller, 100.0f, 20.0f, &kProfileLimits, 1000, &run);
+
+    assert(run.maxRef <= 100.0f);
+    assert(run.maxAbsRate <= 600.0f + 1.0e-3f);
+    assert(run.maxAbsRateStep <= 3.0f * 5000.0f * 0.001f);
+    assert(run.arrivalStep >= 270 && run.arrivalStep <= 300);
+    assert(controller.rampedPressure == 100.0f);
+    printf("✓ profile rise: arrival %d ms, max slope %.1f bar/s\n",
+           run.arrivalStep, (double)run.maxAbsRate);
+}
+
+static void test_profile_fall_uses_fall_bound(void) {
+    HYD_RampController controller;
+    ProfileRun run;
+
+    HYD_RampController_Init(&controller, 140.0f, 0.0f);
+    run_profile(&controller, 80.0f, 20.0f, &kProfileLimits, 1000, &run);
+
+    assert(run.minRef >= 80.0f);
+    assert(run.maxAbsRate <= 300.0f + 1.0e-3f);
+    assert(run.maxAbsRate >= 290.0f);
+    assert(run.arrivalStep > 0);
+    assert(controller.rampedPressure == 80.0f);
+    printf("✓ profile fall: arrival %d ms, max slope %.1f bar/s\n",
+           run.arrivalStep, (double)run.maxAbsRate);
+}
+
+static void test_profile_slower_user_time_wins(void) {
+    HYD_RampController controller;
+    ProfileRun run;
+
+    HYD_RampController_Init(&controller, 0.0f, 0.0f);
+    run_profile(&controller, 100.0f, 1000.0f, &kProfileLimits, 1500, &run);
+
+    assert(run.maxAbsRate <= 100.0f + 1.0e-3f);
+    assert(run.arrivalStep >= 1000 && run.arrivalStep <= 1100);
+    printf("✓ profile 1000 ms transition: arrival %d ms\n", run.arrivalStep);
+}
+
+static void test_profile_reversal_stops_reference(void) {
+    HYD_RampController controller;
+    ProfileRun run;
+    HYD_REAL atSwitch;
+
+    HYD_RampController_Init(&controller, 0.0f, 0.0f);
+    run_profile(&controller, 140.0f, 20.0f, &kProfileLimits, 200, &run);
+    atSwitch = controller.rampedPressure;
+    assert(atSwitch > 70.0f);
+    assert(controller.profileRate > 100.0f);
+
+    run_profile(&controller, 60.0f, 20.0f, &kProfileLimits, 1000, &run);
+    assert(run.maxRef <= atSwitch);
+    assert(run.minRef >= 60.0f);
+    assert(controller.rampedPressure == 60.0f);
+    printf("✓ profile reversal: stopped at %.2f bar, landed on 60\n", (double)atSwitch);
+}
+
+static void test_profile_retarget_same_direction_is_continuous(void) {
+    HYD_RampController controller;
+    ProfileRun run;
+
+    HYD_RampController_Init(&controller, 0.0f, 0.0f);
+    run_profile(&controller, 100.0f, 20.0f, &kProfileLimits, 100, &run);
+    run_profile(&controller, 120.0f, 20.0f, &kProfileLimits, 1000, &run);
+
+    assert(run.maxAbsRateStep <= 3.0f * 5000.0f * 0.001f);
+    assert(run.maxRef <= 120.0f);
+    assert(controller.rampedPressure == 120.0f);
+    printf("✓ profile retarget 100 -> 120 while rising is continuous\n");
+}
+
+static void test_profile_zero_bounds_snap_to_target(void) {
+    HYD_RampController controller;
+    HYD_RampProfileLimits zero = {0.0f, 0.0f, 0.12f};
+    ProfileRun run;
+
+    HYD_RampController_Init(&controller, 10.0f, 0.0f);
+    run_profile(&controller, 50.0f, 20.0f, &zero, 1, &run);
+    assert(controller.rampedPressure == 50.0f);
+    assert(run.maxAbsRate == 0.0f);
+    printf("✓ profile with zero bounds snaps to the target\n");
+}
+
+static void test_legacy_reports_zero_rate(void) {
+    HYD_RampController controller;
+    HYD_RampControllerInput input;
+    HYD_RampControllerOutput output;
+
+    HYD_RampController_Init(&controller, 0.0f, 0.0f);
+    input.targetPressure = 100.0f;
+    input.rampRate = 100.0f;
+    input.currentTime = 0.001f;
+    output.rampedPressureRate = 123.0f;
+    HYD_RampController_ExecuteWithDt(&controller, &input, 0.001f, &output);
+    assert(output.rampedPressure > 0.0f && output.rampedPressure < 100.0f);
+    assert(output.rampedPressureRate == 0.0f);
+    printf("✓ legacy ramp reports zero slope\n");
+}
+
+static void test_profile_then_legacy_continues_to_target(void) {
+    HYD_RampController controller;
+    HYD_RampControllerInput input;
+    HYD_RampControllerOutput output;
+    ProfileRun run;
+    HYD_REAL atSwitch;
+    int k;
+
+    HYD_RampController_Init(&controller, 0.0f, 0.0f);
+    run_profile(&controller, 100.0f, 20.0f, &kProfileLimits, 30, &run);
+    atSwitch = controller.rampedPressure;
+    assert(atSwitch > 0.0f && atSwitch < 100.0f);
+    assert(controller.profileLatched);
+
+    /* Parameter 37 set to 0 mid-ramp: the time-based ramp takes over with
+     * the same target and transition time. */
+    input.targetPressure = 100.0f;
+    input.rampRate = 20.0f;
+    for (k = 0; k < 30; ++k) {
+        input.currentTime = controller.lastTimestamp + 0.001f;
+        HYD_RampController_ExecuteWithDt(&controller, &input, 0.001f, &output);
+    }
+    assert(output.rampedPressure == 100.0f);
+    assert(!controller.profileLatched);
+    assert(output.rampedPressureRate == 0.0f);
+    printf("✓ profile -> legacy at %.2f bar continues to 100\n", (double)atSwitch);
+}
+
+static void test_profile_nan_dt_keeps_reference(void) {
+    HYD_RampController controller;
+    HYD_RampControllerInput input;
+    HYD_RampControllerOutput output;
+    ProfileRun run;
+    HYD_REAL before;
+
+    HYD_RampController_Init(&controller, 0.0f, 0.0f);
+    run_profile(&controller, 100.0f, 20.0f, &kProfileLimits, 30, &run);
+    before = controller.rampedPressure;
+    assert(before > 0.0f && before < 100.0f);
+
+    input.targetPressure = 100.0f;
+    input.rampRate = 20.0f;
+    input.currentTime = controller.lastTimestamp + 0.001f;
+    HYD_RampController_ExecuteProfiledWithDt(&controller, &input, &kProfileLimits,
+                                             (HYD_TIME)NAN, &output);
+    assert(isfinite(controller.rampedPressure));
+    assert(isfinite(controller.profileRate));
+    assert(controller.rampedPressure == before);
+    assert(output.rampedPressure == before);
+    printf("✓ profile ignores NaN dt\n");
+}
+
+/* ===================== Push / handover (spec 2026-12-05 §4.1) ===================== */
+
+static void test_track_profiled_places_reference_without_stepping(void) {
+    HYD_RampController controller;
+    HYD_RampControllerInput input;
+    HYD_RampControllerOutput output;
+
+    HYD_RampController_Init(&controller, 15.0f, 0.0f);
+    input.targetPressure = 120.0f;
+    input.rampRate = 5.0f;
+    input.currentTime = 0.001f;
+    HYD_RampController_TrackProfiled(&controller, &input, &kProfileLimits, 40.0f, 900.0f, &output);
+
+    assert(output.rampedPressure == 40.0f && output.rampedPressureRate == 900.0f);
+    assert(controller.rampedPressure == 40.0f && controller.profileRate == 900.0f);
+    /* The new target is latched with the normal bound, not the tracked slope. */
+    assert(controller.profileLatched && controller.transitionTargetPressure == 120.0f);
+    assert(controller.profileRateLimit == 600.0f);
+    assert(fabs(controller.profileDecel - 5000.0f) < 1.0e-2f);
+    assert(controller.lastTimestamp == 0.001f);
+    printf("✓ push track: reference on the pressure, bound unchanged\n");
+}
+
+static void test_handover_profiled_seeds_and_brakes_to_target(void) {
+    HYD_RampController controller;
+    HYD_RampControllerInput input;
+    ProfileRun run;
+
+    HYD_RampController_Init(&controller, 15.0f, 0.0f);
+    input.targetPressure = 120.0f;
+    input.rampRate = 5.0f;
+    input.currentTime = 0.0f;
+    /* 60 bar rising at 900 bar/s, above the 600 bar/s bound. */
+    HYD_RampController_HandoverProfiled(&controller, &input, &kProfileLimits, 60.0f, 900.0f, 15000.0f);
+    assert(controller.rampedPressure == 60.0f && controller.profileRate == 900.0f);
+    assert(controller.profileLatched && controller.transitionTargetPressure == 120.0f);
+    assert(controller.profileRateLimit == 900.0f);      /* raised to the seeded slope */
+    assert(controller.profileDecel == 15000.0f);         /* raised to the push brake */
+
+    /* Cruise 33 bar at 900 bar/s (37 ms), brake 60 ms: about 97 ms. */
+    run_profile(&controller, 120.0f, 5.0f, &kProfileLimits, 300, &run);
+    assert(run.maxRef <= 120.0f);
+    assert(run.maxAbsRate <= 900.0f + 1.0e-3f);
+    assert(run.maxAbsRateStep <= 4.0f * 15000.0f * 0.001f);   /* the landing snap to zero slope is ≈ 3.2·a·dt at 15000 bar/s² */
+    assert(run.arrivalStep >= 80 && run.arrivalStep <= 120);
+    assert(controller.rampedPressure == 120.0f);
+    printf("✓ push handover: seeded 60 bar / 900 bar/s, arrival %d ms\n", run.arrivalStep);
+}
+
 int main(void) {
     printf("╔════════════════════════════════════════╗\n");
     printf("║  Pressure Ramp Controller Test Suite  ║\n");
@@ -247,6 +499,17 @@ int main(void) {
     test_ramp_symmetry();
     test_ramp_rate_calculation();
     test_zero_ramp_rate();
+    test_profile_rise_is_bounded_and_lands_exactly();
+    test_profile_fall_uses_fall_bound();
+    test_profile_slower_user_time_wins();
+    test_profile_reversal_stops_reference();
+    test_profile_retarget_same_direction_is_continuous();
+    test_profile_zero_bounds_snap_to_target();
+    test_legacy_reports_zero_rate();
+    test_profile_then_legacy_continues_to_target();
+    test_profile_nan_dt_keeps_reference();
+    test_track_profiled_places_reference_without_stepping();
+    test_handover_profiled_seeds_and_brakes_to_target();
 
     printf("\n╔════════════════════════════════════════╗\n");
     printf("║  All tests completed                  ║\n");

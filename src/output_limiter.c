@@ -109,155 +109,345 @@ void HYD_OutputLimiter_Execute(const HYD_OutputLimiterInput* input,
 }
 
 void HYD_OutputLimiter_ResetState(HYD_OutputLimiterState* state) {
+    unsigned int index;
+
     if (state == NULL) return;
     state->pressureLimitActive = false;
-    state->pressureScale = 1.0;
-    state->pressureScaleLastTime = 0.0;
+    state->pressureLimitIntegral = 0.0f;
     state->softLimitBreachActive = false;
     state->softLimitBreachStartTime = 0.0;
     state->softLimitFaultEscalated = false;
+
+    /* 限压制动：回到待命，测量滤波待预置（spec 2026-12-10 §4.3 段开始） */
+    state->brakePrimed = false;
+    state->brakeEngaged = false;
+    state->brakeReachedLatch = false;
+    state->brakeDelayIndex = 0U;
+    state->brakePrevPressure = 0.0f;
+    state->brakeRate = 0.0f;
+    state->brakeVelocity = 0.0f;
+    state->brakeReference = 0.0f;
+    state->brakeReferenceRate = 0.0f;
+    state->brakeLimit = 0.0f;
+    for (index = 0U; index < (unsigned int)HYD_PRESSURE_REF_DELAY_SAMPLES; ++index) {
+        state->brakeDelay[index] = 0.0f;
+    }
+}
+
+static HYD_BOOL HYD_OutputLimiter_IsFinitePositive(HYD_REAL value) {
+    return (value > 0.0f && HYD_OutputLimiter_IsFinite(value)) ? true : false;
+}
+
+HYD_BOOL HYD_OutputLimiter_IsBrakeEnabled(const HYD_OutputLimiterInput* input) {
+    if (input == NULL) return false;
+    return (HYD_OutputLimiter_IsFinitePositive(input->pressureLimitBrakeMarginBar) &&
+            HYD_OutputLimiter_IsFinitePositive(input->effectiveMaxPressure) &&
+            HYD_OutputLimiter_IsFinitePositive(input->pressureLimitKq) &&
+            HYD_OutputLimiter_IsFinitePositive(input->ksysBarPerRpm) &&
+            HYD_OutputLimiter_IsFinitePositive(input->flowToPumpSpeedGain) &&
+            HYD_OutputLimiter_IsFinitePositive(input->velocityToFlowGain)) ? true : false;
 }
 
 /* ============================================================================
- * 压力限制比例限速算法
+ * 速度段限压 PI（spec 2026-11-26 §4.1）
  * ----------------------------------------------------------------------------
- * 当实际压力超过 effectiveMaxPressure 时，按超压比例线性缩减输出流量。
- * actualPressure 与 effectiveMaxPressure 必须同单位，当前 IEC 接口层和
- * HydroMotionLib 压力限制链路均使用 bar，不在此处进行 bar/MPa 换算。
- *
- * 算法：
- *   overRatio = (actualPressure_bar - effectiveMaxPressure_bar) / effectiveMaxPressure_bar
- *   scale = 1.0 - Kp * overRatio
- *   scale = clamp(scale, minScale, 1.0)
- *
- * 设计意图：
- * - Kp=3.0（保守值）：超压10%时输出降至70%，避免振荡
- * - minScale=0：压力明显高于限制时允许撤掉正向流量，避免堵转憋压
- * - 只在 actualPressure > maxPressure 时生效，否则 scale = 1.0
+ * 速度链路流量 Q_v 与限压 PI 输出 Q_p 取小：
+ *   e   = Plim − P（P 不滤波）
+ *   Q_p = Kp·e + I
+ *   选中（Q_p < Q_v）：输出 Q_p，然后 I ← clamp(I + Ki·e·dt, 0, Qmax)
+ *   未选中：输出 Q_v；下一拍 I 取上一拍实际执行流量（外部复位反馈）
+ * 压力越接近 Plim，Q_p 比上一拍流量高出 Kp·e 越少，到 Plim 时接管；
+ * 负载下降后 Q_p 连续升过 Q_v，自动回到速度控制。
+ * actualPressure 与 effectiveMaxPressure 同为 bar。
+ * 返回本拍流量上限；*selected 为 true 表示压力环被选中。
  * ============================================================================ */
-static HYD_REAL HYD_OutputLimiter_CalcPressureScale(
-    HYD_REAL actualPressure,
-    HYD_REAL effectiveMaxPressure)
+static HYD_REAL HYD_OutputLimiter_ApplyPressureLimit(
+    const HYD_OutputLimiterInput* input,
+    HYD_OutputLimiterState* state,
+    HYD_REAL velocityFlow,
+    HYD_REAL maxFlow,
+    HYD_BOOL* selected)
 {
-    HYD_REAL overRatio;
-    HYD_REAL scale;
+    HYD_REAL kp;
+    HYD_REAL ki;
+    HYD_REAL dt;
+    HYD_REAL error;
+    HYD_REAL integral;
+    HYD_REAL pressureFlow;
 
-    /* 未启用或未超压：不限制 */
-    if (effectiveMaxPressure <= 0.0 || actualPressure <= effectiveMaxPressure) {
-        return 1.0;
-    }
-
-    /* 计算超压比例：(实际 - 限制) / 限制 */
-    overRatio = (actualPressure - effectiveMaxPressure) / effectiveMaxPressure;
-
-    /* 比例缩减：Kp 越大响应越快，但振荡风险越高 */
-    scale = 1.0 - HYD_THRESH_PRESSURE_LIMIT_KP * overRatio;
-
-    /* 钳位到 [minScale, 1.0]；较大超压时允许输出降为零。 */
-    if (scale < HYD_THRESH_PRESSURE_LIMIT_MIN_SCALE) {
-        scale = HYD_THRESH_PRESSURE_LIMIT_MIN_SCALE;
-    }
-    if (scale > 1.0) {
-        scale = 1.0;
-    }
-
-    return scale;
-}
-
-static HYD_REAL HYD_OutputLimiter_ResolvePressureHysteresis(
-    HYD_REAL effectiveMaxPressure)
-{
-    HYD_REAL ratio = HYD_THRESH_PRESSURE_LIMIT_HYSTERESIS_RATIO;
-
-    if (!HYD_OutputLimiter_IsFinite(ratio) || ratio <= 0.0) {
-        return 0.0;
-    }
-    if (ratio > 0.5) {
-        ratio = 0.5;
-    }
-    return effectiveMaxPressure * ratio;
-}
-
-/* Maintain a latched process-limit state and release the scale gradually.
- * Pressure reduction is immediate; recovery is deliberately slower so a
- * small measurement ripple around maxPressure cannot restore full flow on
- * every other scan. */
-static HYD_REAL HYD_OutputLimiter_UpdatePressureLimitState(
-    HYD_REAL actualPressure,
-    HYD_REAL effectiveMaxPressure,
-    HYD_TIME currentTime,
-    HYD_OutputLimiterState* state)
-{
-    HYD_REAL targetScale;
-    HYD_REAL releasePressure;
-    HYD_REAL deltaTime;
-    HYD_REAL releaseStep;
-
-    if (state == NULL) {
-        return HYD_OutputLimiter_CalcPressureScale(
-            actualPressure, effectiveMaxPressure);
-    }
-
-    if (effectiveMaxPressure <= 0.0 ||
-        !HYD_OutputLimiter_IsFinite(effectiveMaxPressure) ||
-        !HYD_OutputLimiter_IsFinite(actualPressure)) {
+    *selected = false;
+    if (!(input->effectiveMaxPressure > 0.0f) ||
+        !HYD_OutputLimiter_IsFinite(input->effectiveMaxPressure) ||
+        !HYD_OutputLimiter_IsFinite(input->actualPressure)) {
         state->pressureLimitActive = false;
-        state->pressureScale = 1.0;
-        state->pressureScaleLastTime = currentTime;
-        return 1.0;
+        return velocityFlow;
     }
 
-    releasePressure = effectiveMaxPressure -
-        HYD_OutputLimiter_ResolvePressureHysteresis(effectiveMaxPressure);
-    targetScale = HYD_OutputLimiter_CalcPressureScale(
-        actualPressure, effectiveMaxPressure);
+    kp = (input->pressureLimitKp > 0.0f &&
+          HYD_OutputLimiter_IsFinite(input->pressureLimitKp))
+        ? input->pressureLimitKp : HYD_THRESH_PRESSURE_LIMIT_PI_KP;
+    ki = (input->pressureLimitKi > 0.0f &&
+          HYD_OutputLimiter_IsFinite(input->pressureLimitKi))
+        ? input->pressureLimitKi : HYD_THRESH_PRESSURE_LIMIT_PI_KI;
+    dt = input->deltaTime;
+    if (!HYD_OutputLimiter_IsFinite(dt) || dt <= 0.0f) {
+        dt = 0.001f;
+    } else if (dt > 0.1f) {
+        dt = 0.1f;
+    }
 
-    if (!state->pressureLimitActive) {
-        if (actualPressure > effectiveMaxPressure) {
-            state->pressureLimitActive = true;
-            state->pressureScale = targetScale;
-        } else {
-            state->pressureScale = 1.0;
+    if (state->pressureLimitActive) {
+        integral = state->pressureLimitIntegral;
+    } else {
+        integral = HYD_OutputLimiter_IsFinite(input->previousCommandFlow)
+            ? input->previousCommandFlow : 0.0f;
+        if (integral < 0.0f) {
+            integral = 0.0f;
+        } else if (integral > maxFlow) {
+            integral = maxFlow;
         }
-        state->pressureScaleLastTime = currentTime;
-        return state->pressureScale;
     }
 
-    if (actualPressure > effectiveMaxPressure) {
-        /* Pressure above the limit must never cause output recovery. */
-        if (targetScale < state->pressureScale) {
-            state->pressureScale = targetScale;
+    error = input->effectiveMaxPressure - input->actualPressure;
+    pressureFlow = kp * error + integral;
+    if (pressureFlow < velocityFlow) {
+        *selected = true;
+        integral += ki * error * dt;
+        if (integral < 0.0f) {
+            integral = 0.0f;
+        } else if (integral > maxFlow) {
+            integral = maxFlow;
+        }
+    }
+
+    state->pressureLimitActive = *selected;
+    state->pressureLimitIntegral = integral;
+    return *selected ? pressureFlow : velocityFlow;
+}
+
+/* 制动模式的 kp/ki/dt：取法与 HYD_OutputLimiter_ApplyPressureLimit 相同（参数 40/41，0 用默认；
+ * dt 非正或非有限按 1 ms，上限 0.1 s）。该函数为参数 46 = 0 逐拍一致保持原样，这里单列一份。 */
+static void HYD_OutputLimiter_ResolveBrakeTuning(
+    const HYD_OutputLimiterInput* input,
+    HYD_REAL* kp,
+    HYD_REAL* ki,
+    HYD_REAL* dt)
+{
+    *kp = (input->pressureLimitKp > 0.0f &&
+           HYD_OutputLimiter_IsFinite(input->pressureLimitKp))
+        ? input->pressureLimitKp : HYD_THRESH_PRESSURE_LIMIT_PI_KP;
+    *ki = (input->pressureLimitKi > 0.0f &&
+           HYD_OutputLimiter_IsFinite(input->pressureLimitKi))
+        ? input->pressureLimitKi : HYD_THRESH_PRESSURE_LIMIT_PI_KI;
+    *dt = input->deltaTime;
+    if (!HYD_OutputLimiter_IsFinite(*dt) || *dt <= 0.0f) {
+        *dt = 0.001f;
+    } else if (*dt > 0.1f) {
+        *dt = 0.1f;
+    }
+}
+
+/* ============================================================================
+ * 速度段限压制动点交接（spec 2026-12-10 §4.3–§4.5，参数 46 > 0）
+ * ----------------------------------------------------------------------------
+ * 待命：输出 Q_v，只更新 Ṗ、vs 滤波；Plim − P ≤ D(v) = v·Td + v²/(2·DECEL) + M
+ *       且未被段末判断（§4.5）推迟时交接。
+ * 交接：参考 r 超前 Td 起步，延迟线沿实测斜率预置（最旧一格 min(P, Plim)），
+ *       积分按上一拍实际执行流量无扰接续（仅交接拍无扰：预置积分大于 Qhold 时
+ *       ——ACT_VELOCITY 未接或符号接反——下一拍被截到 Qhold，流量台阶降到
+ *       保压流量附近，见 spec §4.7）。
+ * 交接后（§4.4）：参考按 DECEL 制动到 Plim；
+ *       Q = ṙ/(Kq·G) + r/(ksys·G) + Kv·vs + Kp·(r_d − P) + I，与 Q_v 取小；
+ *       下限 P > Plim 时 minFlow（反转卸压），否则 0；积分限在 [−base, Qhold]。
+ *       速度链路重新被选中、参考已到 Plim 且 P < Plim − REARM 时回到待命。
+ * 顺序同 docs/data_deg/1210/sim_ref/sim.py：Limiter2 制动分支 + Limiter5 积分上限
+ * + Limiter6 反转只在 P > Plim。返回本拍流量（已按下限 lo 取大）；
+ * *selected 为压力路径本拍被选中，*reached 为对外限压标志（§4.4 第 7 条）。
+ * ============================================================================ */
+static HYD_REAL HYD_OutputLimiter_ApplyPressureLimitBrake(
+    const HYD_OutputLimiterInput* input,
+    HYD_OutputLimiterState* state,
+    HYD_REAL velocityFlow,
+    HYD_REAL maxFlow,
+    HYD_REAL minFlow,
+    HYD_BOOL* selected,
+    HYD_BOOL* reached)
+{
+    const HYD_REAL pressure = input->actualPressure;
+    const HYD_REAL limit = input->effectiveMaxPressure;
+    const HYD_REAL margin = input->pressureLimitBrakeMarginBar;
+    const HYD_REAL gain = input->flowToPumpSpeedGain;
+    HYD_REAL kp;
+    HYD_REAL ki;
+    HYD_REAL dt;
+    HYD_REAL td;
+    HYD_REAL drivenVelocity;
+    HYD_REAL rate;
+    HYD_REAL screwVelocity;
+    HYD_REAL reference;
+    HYD_REAL referenceRate;
+    HYD_REAL cap;
+    HYD_REAL rateFloor;
+    HYD_REAL delayed;
+    HYD_REAL base;
+    HYD_REAL error;
+    HYD_REAL flow;
+    HYD_REAL lo;
+    HYD_REAL hold;
+    HYD_REAL integral;
+    unsigned int index;
+
+    *selected = false;
+    *reached = false;
+    if (!HYD_OutputLimiter_IsFinite(pressure)) {
+        /* 压力反馈无效：同现有 PI 走速度链路；回到待命，滤波重新预置 */
+        state->brakePrimed = false;
+        state->brakeEngaged = false;
+        state->brakeReachedLatch = false;
+        state->pressureLimitActive = false;
+        return velocityFlow;
+    }
+
+    HYD_OutputLimiter_ResolveBrakeTuning(input, &kp, &ki, &dt);
+    td = (HYD_REAL)HYD_PRESSURE_REF_DELAY_SAMPLES * dt;
+    drivenVelocity = HYD_OutputLimiter_IsFinite(input->drivenVelocity)
+        ? input->drivenVelocity : 0.0f;
+
+    /* 1. 测量滤波（§4.2）：段开始后第一拍预置，Ṗ = 0 */
+    if (!state->brakePrimed) {
+        state->brakePrevPressure = pressure;
+        state->brakeRate = 0.0f;
+        state->brakeVelocity = drivenVelocity;
+        state->brakePrimed = true;
+    } else {
+        state->brakeRate += HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA *
+            ((pressure - state->brakePrevPressure) / dt - state->brakeRate);
+        state->brakePrevPressure = pressure;
+        state->brakeVelocity += HYD_THRESH_PRESSURE_LIMIT_VEL_ALPHA *
+            (drivenVelocity - state->brakeVelocity);
+    }
+    rate = (state->brakeRate > 0.0f) ? state->brakeRate : 0.0f;
+    screwVelocity = (state->brakeVelocity > 0.0f) ? state->brakeVelocity : 0.0f;
+
+    /* 2. 段内改了 Plim：回到待命，按新 Plim 重新判断制动点 */
+    if (state->brakeEngaged && limit != state->brakeLimit) {
+        state->brakeEngaged = false;
+        state->brakeReachedLatch = false;
+    }
+
+    /* 3. 待命：等制动点（§4.3），段末判断推迟（§4.5） */
+    if (!state->brakeEngaged) {
+        HYD_REAL room = limit - pressure;
+        HYD_REAL previousFlow;
+
+        if (room > rate * td +
+                   rate * rate / (2.0f * HYD_THRESH_PRESSURE_LIMIT_BRAKE_DECEL) + margin ||
+            (room > margin && input->hasTargetPosition &&
+             screwVelocity >= HYD_THRESH_PRESSURE_LIMIT_GUARD_MIN_VEL &&
+             input->remainingStroke > 0.0f &&
+             pressure + rate * input->remainingStroke / screwVelocity + margin < limit)) {
+            state->pressureLimitActive = false;
+            return velocityFlow;
+        }
+
+        /* 交接：参考超前 Td，延迟线第 j 格 = min(P + v·j·dt, Plim)，积分无扰接续 */
+        state->brakeEngaged = true;
+        state->brakeReachedLatch = false;
+        state->brakeLimit = limit;
+        reference = pressure + rate * td;
+        state->brakeReference = (reference < limit) ? reference : limit;
+        state->brakeReferenceRate = (state->brakeReference < limit) ? rate : 0.0f;
+        for (index = 0U; index < (unsigned int)HYD_PRESSURE_REF_DELAY_SAMPLES; ++index) {
+            HYD_REAL seed = pressure + rate * dt * (HYD_REAL)index;
+            state->brakeDelay[index] = (seed < limit) ? seed : limit;
+        }
+        state->brakeDelayIndex = 0U;
+        previousFlow = HYD_OutputLimiter_IsFinite(input->previousCommandFlow)
+            ? input->previousCommandFlow : 0.0f;
+        state->pressureLimitIntegral = previousFlow -
+            (state->brakeReferenceRate / (input->pressureLimitKq * gain) +
+             state->brakeReference / (input->ksysBarPerRpm * gain)) -
+            input->velocityToFlowGain * screwVelocity;
+    }
+
+    /* 4. 参考：巡航斜率 ṙ，按 DECEL 制动到 Plim；制动曲线允许时至少 MIN_RATE */
+    reference = state->brakeReference;
+    referenceRate = state->brakeReferenceRate;
+    cap = (limit > reference)
+        ? sqrtf(2.0f * HYD_THRESH_PRESSURE_LIMIT_BRAKE_DECEL * (limit - reference)) : 0.0f;
+    rateFloor = (cap < HYD_THRESH_PRESSURE_LIMIT_REF_MIN_RATE)
+        ? cap : HYD_THRESH_PRESSURE_LIMIT_REF_MIN_RATE;
+    if (referenceRate < rateFloor) {
+        referenceRate = rateFloor;
+    }
+    if (referenceRate > cap) {
+        referenceRate = cap;
+    }
+    reference += referenceRate * dt;
+    if (reference >= limit) {
+        reference = limit;
+        referenceRate = 0.0f;
+    }
+    state->brakeReference = reference;
+    state->brakeReferenceRate = referenceRate;
+
+    /* 5. 延迟线：压入 r，取出 Td 前的 r_d */
+    delayed = state->brakeDelay[state->brakeDelayIndex];
+    state->brakeDelay[state->brakeDelayIndex] = reference;
+    state->brakeDelayIndex = (HYD_UINT8)
+        ((state->brakeDelayIndex + 1U) % (unsigned int)HYD_PRESSURE_REF_DELAY_SAMPLES);
+
+    /* 6. 流量平衡前馈 + 运动前馈 + PI；下限只在 P > Plim 时放开到反转卸压 */
+    base = referenceRate / (input->pressureLimitKq * gain) +
+           reference / (input->ksysBarPerRpm * gain) +
+           input->velocityToFlowGain * screwVelocity;
+    error = delayed - pressure;
+    integral = state->pressureLimitIntegral;
+    flow = base + kp * error + integral;
+    lo = (pressure > limit) ? minFlow : 0.0f;
+    hold = limit / (input->ksysBarPerRpm * gain);
+
+    /* 7. 与速度链路取小 */
+    if (flow < velocityFlow) {
+        *selected = true;
+        if (!(flow <= lo && error < 0.0f)) {
+            integral += ki * error * dt;
+            if (integral < -base) {
+                integral = -base;
+            }
+            if (integral > maxFlow) {
+                integral = maxFlow;
+            }
+        }
+        if (integral > hold) {
+            integral = hold;
+        }
+        if (flow < lo) {
+            flow = lo;
         }
     } else {
-        /* Below the limit, recover gradually. The hysteresis threshold
-         * determines when the limit state may finally be cleared. */
-        deltaTime = currentTime - state->pressureScaleLastTime;
-        if (!HYD_OutputLimiter_IsFinite(deltaTime) || deltaTime <= 0.0) {
-            deltaTime = 0.001;
-        } else if (deltaTime > 0.1) {
-            deltaTime = 0.1;
+        flow = velocityFlow;
+        integral = velocityFlow - base - kp * error;
+        if (integral > hold) {
+            integral = hold;
         }
-        releaseStep = ((actualPressure <= releasePressure)
-                           ? HYD_THRESH_PRESSURE_LIMIT_SCALE_FAST_RELEASE_RATE
-                           : HYD_THRESH_PRESSURE_LIMIT_SCALE_RELEASE_RATE) *
-                      deltaTime;
-        if (!HYD_OutputLimiter_IsFinite(releaseStep) || releaseStep < 0.0) {
-            releaseStep = 0.0;
-        }
-        state->pressureScale += releaseStep;
-        if (state->pressureScale > 1.0) {
-            state->pressureScale = 1.0;
-        }
-        if (actualPressure <= releasePressure && state->pressureScale >= 1.0) {
-            state->pressureLimitActive = false;
-        } else if (state->pressureLimitActive && state->pressureScale >= 1.0) {
-            /* Keep a small derate while inside the hysteresis band. */
-            state->pressureScale = 0.999;
+        if (reference >= limit &&
+            pressure < limit - HYD_THRESH_PRESSURE_LIMIT_REARM_BAR) {
+            /* 负载消失：回到待命，恢复速度控制 */
+            state->brakeEngaged = false;
+            state->brakeReachedLatch = false;
         }
     }
 
-    state->pressureScaleLastTime = currentTime;
-    return state->pressureScale;
+    /* 8. 对外限压标志：交接后 P 曾到 Plim − REACHED，锁存到回到待命 */
+    if (state->brakeEngaged &&
+        pressure >= limit - HYD_THRESH_PRESSURE_LIMIT_REACHED_BAR) {
+        state->brakeReachedLatch = true;
+    }
+    *reached = (*selected && state->brakeReachedLatch) ? true : false;
+    state->pressureLimitActive = *selected;
+    state->pressureLimitIntegral = integral;
+    return flow;
 }
 
 /* ============================================================================
@@ -364,11 +554,8 @@ void HYD_OutputLimiter_ExecuteWithProtection(
     HYD_REAL commandFlow;
     HYD_REAL pumpSpeed;
     HYD_REAL ratio;
-    HYD_REAL pressureScale;
     HYD_REAL softLimitScale;
-    HYD_REAL finalScale;
     HYD_DiagnosticCode softLimitDiag;
-    HYD_BOOL pressureLimitActive;
 
     if (output == NULL) return;
 
@@ -376,6 +563,7 @@ void HYD_OutputLimiter_ExecuteWithProtection(
     output->pumpSpeed = 0.0;
     output->derated = false;
     output->pressureLimitActive = false;
+    output->pressureLimitReached = false;
     output->softLimitActive = false;
     output->diagnosticCode = HYD_DIAG_CODE_NONE;
 
@@ -408,47 +596,68 @@ void HYD_OutputLimiter_ExecuteWithProtection(
         output->derated = true;
     }
 
-    /* --- 2. 计算压力限制 scale（独立于软限位） --- */
-    pressureScale = HYD_OutputLimiter_UpdatePressureLimitState(
-        input->actualPressure,
-        input->effectiveMaxPressure,
-        input->currentTime,
-        state);
-    pressureLimitActive = (state != NULL)
-        ? state->pressureLimitActive
-        : (pressureScale < 1.0);
-
-    /* --- 3. 计算软限位 scale（独立于压力限制） --- */
+    /* --- 2. 软限位减速 --- */
     softLimitScale = HYD_OutputLimiter_CalcSoftLimitScale(
         input->actualPosition, input->strokeMm,
         input->softLimitRetractMm, input->softLimitBandMm,
         input->direction);
-
-    /* --- 4. 取两者较小值作为最终 scale（不叠加相乘） ---
-     * 设计决策：两种保护独立评估，取更严格的那个生效。
-     * 例：pressureScale=0.7, softLimitScale=0.5 → finalScale=0.5 */
-    finalScale = (pressureScale < softLimitScale) ? pressureScale : softLimitScale;
-
-    /* --- 5. 应用 finalScale --- */
-    if (finalScale < 1.0) {
-        commandFlow *= finalScale;
-        pumpSpeed *= finalScale;
-
-        if (softLimitScale <= pressureScale) {
-            output->softLimitActive = true;
-        }
+    if (softLimitScale < 1.0f) {
+        commandFlow *= softLimitScale;
+        pumpSpeed *= softLimitScale;
+        output->softLimitActive = true;
         output->derated = true;
     }
-    output->pressureLimitActive = pressureLimitActive;
 
-    /* --- 6. 软限位诊断；段压力限幅本身不是库级故障 --- */
+    /* --- 3. 限压 PI 与速度链路流量取小（spec 2026-11-26 §4.1）；
+     *        制动模式启用时压力路径改走制动点交接（spec 2026-12-10 §4.1–§4.5） --- */
+    {
+        HYD_OutputLimiterState scratch;
+        HYD_OutputLimiterState* piState = state;
+        HYD_BOOL pressureSelected;
+        HYD_BOOL pressureReached;
+        HYD_REAL limitedFlow;
+        HYD_REAL maxFlow = input->pumpSpeedLimit / input->flowToPumpSpeedGain;
+
+        if (piState == NULL) {
+            HYD_OutputLimiter_ResetState(&scratch);
+            piState = &scratch;
+        }
+        if (HYD_OutputLimiter_IsBrakeEnabled(input)) {
+            limitedFlow = HYD_OutputLimiter_ApplyPressureLimitBrake(
+                input, piState, commandFlow, maxFlow, minFlow,
+                &pressureSelected, &pressureReached);
+        } else {
+            /* 未启用：清制动状态，现有 PI 本拍从 previousCommandFlow 起算；
+             * 滤波待预置，重新启用时不拿旧的上一拍压力算 Ṗ */
+            if (piState->brakeEngaged) {
+                piState->brakeEngaged = false;
+                piState->brakeReachedLatch = false;
+                piState->pressureLimitActive = false;
+            }
+            piState->brakePrimed = false;
+            limitedFlow = HYD_OutputLimiter_ApplyPressureLimit(
+                input, piState, commandFlow, maxFlow, &pressureSelected);
+            pressureReached = pressureSelected;
+        }
+        if (pressureSelected) {
+            /* 制动模式已按 lo（0 或 minFlow）取大：minFlow ≤ 0 时此处不起作用 */
+            commandFlow = (limitedFlow > minFlow) ? limitedFlow : minFlow;
+            pumpSpeed = commandFlow * input->flowToPumpSpeedGain;
+            output->pressureLimitActive = true;
+            output->softLimitActive = false;
+            output->derated = true;
+        }
+        output->pressureLimitReached = pressureReached;
+    }
+
+    /* --- 4. 软限位诊断；段压力限幅本身不是库级故障 --- */
     if (state != NULL) {
         softLimitDiag = HYD_OutputLimiter_UpdateSoftLimitDiag(
             softLimitScale, input->currentTime, state);
         output->diagnosticCode = softLimitDiag;
     }
 
-    /* --- 7. pumpSpeedLimit 硬裁剪（最终兜底） --- */
+    /* --- 5. pumpSpeedLimit 硬裁剪（最终兜底） --- */
     {
         HYD_REAL lo = minSpeed;
         HYD_REAL hi = input->pumpSpeedLimit;

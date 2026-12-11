@@ -1,0 +1,1 @@
+cd ~/project/hdy-motion-light && gcc -std=c99 -O1 -Iinclude -Iinclude/matiec/lib/C .superpowers/lp-debug/obstacle_trace.c out/build/unixgcc/libHydroMotionLib.a -lm -o /tmp/obstacle_trace && /tmp/obstacle_trace

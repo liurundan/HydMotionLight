@@ -216,6 +216,235 @@ static void test_hydraulic_response_delay_roundtrip_and_validation(void) {
                     "Rejected writes must keep the last accepted delay");
 }
 
+static void test_pressure_model_parameters_roundtrip_and_validation(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+    HYD_BOOL ok;
+
+    HYD_MotionControlFB_Init(&fb);
+
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_KQ_BAR_PER_S_RPM, &value);
+    ASSERT_TRUE(ok, "Kq parameter should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Kq should default to zero (legacy path)");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_BRAKE_TIME, &value);
+    ASSERT_TRUE(ok, "Pressure brake time should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Pressure brake time should default to zero");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PUMP_RIPPLE_ORDER, &value);
+    ASSERT_TRUE(ok, "Pump ripple order should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Pump ripple order should default to zero");
+
+    ASSERT_EQ((int)HYD_PARAM_KQ_BAR_PER_S_RPM, 37, "Kq is parameter 37");
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_BRAKE_TIME, 38, "Brake time is parameter 38");
+    ASSERT_EQ((int)HYD_PARAM_PUMP_RIPPLE_ORDER, 39, "Ripple order is parameter 39");
+
+    ok = HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_KQ_BAR_PER_S_RPM, 2.9f);
+    ASSERT_TRUE(ok, "Positive Kq should be writable");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_KQ_BAR_PER_S_RPM, &value);
+    ASSERT_FLOAT_EQ(value, 2.9f, 0.0001f, "Kq should round-trip in bar/s/rpm");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_KQ_BAR_PER_S_RPM, -1.0f),
+                "Negative Kq should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_KQ_BAR_PER_S_RPM, NAN),
+                "Non-finite Kq should be rejected");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_KQ_BAR_PER_S_RPM, 0.0f),
+                "Zero Kq should select the legacy path");
+
+    ok = HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_BRAKE_TIME, 150.0f);
+    ASSERT_TRUE(ok, "A 150 ms brake time should be writable");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_BRAKE_TIME, &value);
+    ASSERT_FLOAT_EQ(value, 150.0f, 0.0001f, "Brake time should round-trip in ms");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_BRAKE_TIME, 2000.0f),
+                "The 2000 ms upper bound should be accepted");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_BRAKE_TIME, 2000.5f),
+                "Brake times above 2000 ms should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_BRAKE_TIME, -1.0f),
+                "Negative brake time should be rejected");
+
+    ok = HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_RIPPLE_ORDER, 12.0f);
+    ASSERT_TRUE(ok, "Ripple order 12 should be writable");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PUMP_RIPPLE_ORDER, &value);
+    ASSERT_FLOAT_EQ(value, 12.0f, 0.0f, "Ripple order should round-trip");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_RIPPLE_ORDER, 12.5f),
+                "Non-integer ripple order should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_RIPPLE_ORDER, 65.0f),
+                "Ripple order above 64 should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_RIPPLE_ORDER, -1.0f),
+                "Negative ripple order should be rejected");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PUMP_RIPPLE_ORDER, &value);
+    ASSERT_FLOAT_EQ(value, 12.0f, 0.0f, "Rejected writes keep the last accepted order");
+}
+
+static void test_pressure_limit_pi_parameters_roundtrip_and_validation(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+    HYD_BOOL ok;
+
+    HYD_MotionControlFB_Init(&fb);
+
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_LIMIT_KP, 40, "Pressure-limit Kp is parameter 40");
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_LIMIT_KI, 41, "Pressure-limit Ki is parameter 41");
+
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KP, &value);
+    ASSERT_TRUE(ok, "Pressure-limit Kp should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Pressure-limit Kp should default to zero (built-in default)");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KI, &value);
+    ASSERT_TRUE(ok, "Pressure-limit Ki should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Pressure-limit Ki should default to zero (built-in default)");
+
+    ok = HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KP, 2.2f);
+    ASSERT_TRUE(ok, "Positive pressure-limit Kp should be writable");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KP, &value);
+    ASSERT_FLOAT_EQ(value, 2.2f, 0.0001f, "Pressure-limit Kp should round-trip in L/min/bar");
+    ok = HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KI, 35.0f);
+    ASSERT_TRUE(ok, "Positive pressure-limit Ki should be writable");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KI, &value);
+    ASSERT_FLOAT_EQ(value, 35.0f, 0.0001f, "Pressure-limit Ki should round-trip in L/min/(bar*s)");
+
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KP, -1.0f),
+                "Negative pressure-limit Kp should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KI, NAN),
+                "Non-finite pressure-limit Ki should be rejected");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KP, &value);
+    ASSERT_FLOAT_EQ(value, 2.2f, 0.0001f, "Rejected writes keep the last accepted Kp");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KP, 0.0f),
+                "Zero pressure-limit Kp should select the built-in default");
+}
+
+static void test_pressure_relief_speed_parameter_roundtrip_and_validation(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+    HYD_BOOL ok;
+
+    HYD_MotionControlFB_Init(&fb);
+
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_RELIEF_SPEED, 42, "Relief pump speed is parameter 42");
+
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, &value);
+    ASSERT_TRUE(ok, "Relief pump speed should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Relief pump speed should default to zero (built-in ratio)");
+
+    ok = HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, 300.0f);
+    ASSERT_TRUE(ok, "Positive relief pump speed should be writable");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, &value);
+    ASSERT_FLOAT_EQ(value, 300.0f, 0.0f, "Relief pump speed should round-trip in rpm");
+
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, -1.0f),
+                "Negative relief pump speed should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, NAN),
+                "Non-finite relief pump speed should be rejected");
+    ok = HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, &value);
+    ASSERT_FLOAT_EQ(value, 300.0f, 0.0f, "Rejected writes keep the last accepted relief speed");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_RELIEF_SPEED, 0.0f),
+                "Zero relief pump speed should select the built-in ratio");
+}
+
+static void test_pressure_notch_and_push_parameters_roundtrip_and_validation(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+
+    HYD_MotionControlFB_Init(&fb);
+
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_NOTCH_HZ, 43, "Notch centre is parameter 43");
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 44, "Push gate is parameter 44");
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_MOTION_MIN_VEL, 45, "Motion feed threshold is parameter 45");
+    ASSERT_EQ((int)HYD_PARAM_COUNT, 48, "Parameter count follows parameter 47");
+
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, &value),
+                "Notch centre should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Notch defaults to off");
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, &value),
+                "Push gate should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Push defaults to off");
+
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, 46.0f),
+                "46 Hz should be accepted");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, &value);
+    ASSERT_FLOAT_EQ(value, 46.0f, 0.0f, "Notch centre should round-trip in Hz");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, 19.9f),
+                "Below 20 Hz should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, 200.1f),
+                "Above 200 Hz should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, NAN),
+                "Non-finite notch centre should be rejected");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, &value);
+    ASSERT_FLOAT_EQ(value, 46.0f, 0.0f, "Rejected writes keep 46 Hz");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, 0.0f),
+                "0 should switch the notch off");
+
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 60.0f),
+                "60 bar should be accepted");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, &value);
+    ASSERT_FLOAT_EQ(value, 60.0f, 0.0f, "Push gate should round-trip in bar");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, -1.0f),
+                "Negative push gate should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, INFINITY),
+                "Non-finite push gate should be rejected");
+
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, &value),
+                "Motion feed threshold should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Motion feed defaults to off");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, 0.5f),
+                "0.5 mm/s should be accepted");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, &value);
+    ASSERT_FLOAT_EQ(value, 0.5f, 0.0f, "Motion feed threshold should round-trip in mm/s");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, -0.1f),
+                "Negative motion feed threshold should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, NAN),
+                "Non-finite motion feed threshold should be rejected");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_MOTION_MIN_VEL, &value);
+    ASSERT_FLOAT_EQ(value, 0.5f, 0.0f, "Rejected writes keep 0.5 mm/s");
+}
+
+static void test_pressure_limit_brake_parameters_roundtrip_and_validation(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+
+    HYD_MotionControlFB_Init(&fb);
+
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, 46, "Brake margin is parameter 46");
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_LIMIT_KQ, 47, "Limiter Kq is parameter 47");
+    ASSERT_EQ((int)HYD_PARAM_COUNT, 48, "Parameter count follows parameter 47");
+
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, &value),
+                "Brake margin should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Brake margin defaults to off");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, 6.0f),
+                "6 bar brake margin should be accepted");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, &value);
+    ASSERT_FLOAT_EQ(value, 6.0f, 0.0f, "Brake margin should round-trip in bar");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, -0.1f),
+                "Negative brake margin should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, NAN),
+                "NaN brake margin should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, INFINITY),
+                "Infinite brake margin should be rejected");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, &value);
+    ASSERT_FLOAT_EQ(value, 6.0f, 0.0f, "Rejected writes keep 6 bar");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, 0.0f),
+                "0 should switch the brake mode off");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, &value);
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Brake margin reads back 0 after switching off");
+
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, &value),
+                "Limiter Kq should be readable");
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Limiter Kq defaults to zero (uses parameter 37)");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, 0.85f),
+                "0.85 bar/s/rpm limiter Kq should be accepted");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, &value);
+    ASSERT_FLOAT_EQ(value, 0.85f, 0.0f, "Limiter Kq should round-trip in bar/s/rpm");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, -0.1f),
+                "Negative limiter Kq should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, NAN),
+                "NaN limiter Kq should be rejected");
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, INFINITY),
+                "Infinite limiter Kq should be rejected");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, &value);
+    ASSERT_FLOAT_EQ(value, 0.85f, 0.0f, "Rejected writes keep 0.85 bar/s/rpm");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, 0.0f),
+                "0 should select parameter 37");
+    HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_KQ, &value);
+    ASSERT_FLOAT_EQ(value, 0.0f, 0.0f, "Limiter Kq reads back 0 after reset");
+}
+
 static void test_pressure_controller_type_validation(void) {
     HYD_MotionControlFB fb;
     HYD_REAL val;
@@ -345,6 +574,11 @@ int main(void) {
     test_ksys_bar_per_rpm_roundtrip_and_validation();
     test_zero_end_settle_velocity_roundtrip_and_validation();
     test_hydraulic_response_delay_roundtrip_and_validation();
+    test_pressure_model_parameters_roundtrip_and_validation();
+    test_pressure_limit_pi_parameters_roundtrip_and_validation();
+    test_pressure_relief_speed_parameter_roundtrip_and_validation();
+    test_pressure_notch_and_push_parameters_roundtrip_and_validation();
+    test_pressure_limit_brake_parameters_roundtrip_and_validation();
     test_pressure_controller_type_validation();
     test_write_read_bool_roundtrip();
     test_invalid_param_number();

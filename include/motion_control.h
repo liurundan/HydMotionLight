@@ -115,10 +115,11 @@
  * - RESET: handled by RESET input and consumed on the next Cycle()/Scan()/Execute()
  *
  * Execution identity contract (IEC adapter ownership tracking):
- * The FB exposes two distinct uint16_t epochs that the IEC adapter
+ * The FB exposes two distinct epochs that the IEC adapter
  * (motion_interface.c) uses to detect command takeover.
  * - _executionId:
- *   Per-segment execution epoch. Advances on EVERY successful
+ *   32-bit per-axis epoch, preserved across soft reset. Low word zero is
+ *   reserved for older IEC commands. Advances on EVERY successful
  *   HYD_BeginSegment, including recipe NextSegment. Used by
  *   direct-command paths (MoveAbsolute / MoveVelocity / PressureHandle /
  *   Stop) where each new segment represents a brand-new direct session.
@@ -220,6 +221,14 @@ typedef struct {
 } HYD_DirectTicketRecord;
 
 typedef struct {
+    uint32_t ticket;
+    HYD_UINT8 kind; /* HYD_DirectCommandKind, kept compact in the per-axis pool */
+    HYD_BOOL positionReached;
+    HYD_BOOL inEndVelocity;
+    HYD_BOOL consumed;
+} HYD_DirectCompletionRecord;
+
+typedef struct {
     HYD_UINT16 flags;
     HYD_DirectCommandKind ownerKind;
     uint16_t ownerTicket;
@@ -268,10 +277,10 @@ typedef struct {
     HYD_MotionSegment RECIPE[HYD_MAX_SEGMENTS];
     HYD_MotionSegment DIRECT_SEGMENT;
 
-    /* Pump physical parameters. When valid (displacement > 0 and volumetricEfficiency > 0),
-     * the library derives flowToPumpSpeedGain and pumpSpeedLimit from these instead of
-     * using the legacy FLOW_TO_PUMP_SPEED_GAIN / PUMP_SPEED_LIMIT fields.
-     * Zero-initialized after Init() = inactive (legacy fields used). */
+    /* Pump physical calibration takes precedence when displacement and maximum
+     * speed are finite and positive, efficiency is in (0,1], and the derived
+     * gain and flow are finite and positive. Otherwise the library uses
+     * FLOW_TO_PUMP_SPEED_GAIN and PUMP_SPEED_LIMIT. Init() clears the calibration. */
     HYD_PumpConfig pumpConfig;
 
     /* Cylinder physical parameters. When the current direction has a configured
@@ -336,7 +345,7 @@ typedef struct {
     HYD_DirectCommandKind _directOwnerKind;
     HYD_DirectSessionState _directSessionState;
     uint16_t _directOwnerTicket;
-    HYD_DirectTicketRecord _directCompletedTicket;
+    HYD_DirectCompletionRecord _directCompletedTicket;
     HYD_DirectTicketRecord _directPreemptedTickets[HYD_DIRECT_PREEMPTED_HISTORY_CAPACITY];
     HYD_UINT8 _directPreemptedCount;
     HYD_ContinuousAbsoluteContext _directContinuousAbsolute;
@@ -366,6 +375,11 @@ typedef struct {
     HYD_RampController _rampController;
     HYD_MotionPlannerState _plannerState;
     HYD_PressureControllerState _pressureController;
+    HYD_PressureRippleCompState _pressureRippleComp; /* learned pump ripple; kept across segments */
+    /* Pressure motion flow feed (parameter 45). _motionRate sits here and
+     * _motionPrevPosition before _params so the 8-byte members keep their
+     * alignment (.motionAlgoSection budget, test_fb_pool_budget). */
+    HYD_REAL _motionRate;          /* mm/s, filtered position rate, HYD_THRESH_PRESSURE_MOTION_RATE_TAU_S */
 
     /* --- Completion detection --- */
     HYD_TIME _completionCandidateStartTime;
@@ -397,10 +411,11 @@ typedef struct {
     HYD_UINT8 _index;
     HYD_UINT8 mechanismType;
     HYD_UINT8 mechanismSlot;
-    uint16_t _executionId;
+    uint32_t _executionId;
     uint16_t _recipeBatchId;
     HYD_BOOL _useSimulation;
     HYD_BOOL _configuredUseRecipe;
+    HYD_REAL _motionPrevPosition;  /* mm, position of the last running scan (motion flow feed) */
     HYD_MotionFBParams _params;
 
     /* --- Simulation feedback (test only) --- */
@@ -511,6 +526,8 @@ HYD_BOOL HYD_MotionControlFB_AcknowledgeDiagnostics(HYD_MotionControlFB* fb);
 
 HYD_DirectCommandKind HYD_MotionControlFB_GetDirectOwnerKind(const HYD_MotionControlFB* fb);
 HYD_DirectSessionState HYD_MotionControlFB_GetDirectSessionState(const HYD_MotionControlFB* fb);
+/* Current direct command, including its retained completion. Zero means no owner. */
+uint32_t HYD_MotionControlFB_GetDirectCommandId(const HYD_MotionControlFB* fb);
 uint16_t HYD_MotionControlFB_GetDirectOwnerTicket(const HYD_MotionControlFB* fb);
 HYD_BOOL HYD_MotionControlFB_WasDirectTicketPreempted(const HYD_MotionControlFB* fb,
                                                       uint16_t ticket,
@@ -559,6 +576,22 @@ HYD_BOOL HYD_MotionControlFB_ResolveMaxTemplateVelocity(
     HYD_REAL *velocityRatioMax,
     HYD_REAL *flowLimit,
     HYD_DiagnosticCode *code);
+
+/* Effective Stop ramp duration, scaled by the velocity change it has to remove
+ * (spec 2026-12-09). startMagnitude / referenceMagnitude are mm/s,
+ * configuredSeconds is s. Returns a value in [0, configuredSeconds]; an invalid
+ * start or reference falls back to configuredSeconds. */
+HYD_TIME HYD_ResolveStopRampSeconds(HYD_REAL startMagnitude,
+                                    HYD_REAL referenceMagnitude,
+                                    HYD_TIME configuredSeconds);
+
+/* Effective pressure mode forward flow cap in L/min, or zero if unavailable. */
+HYD_REAL HYD_MotionControlFB_GetPressureModeMaxFlow(const HYD_MotionControlFB *fb);
+
+/* Resolve the pump calibration in use. Either output pointer may be NULL. */
+void HYD_MotionControlFB_GetEffectivePumpConfig(const HYD_MotionControlFB *fb,
+                                               HYD_REAL *gain,
+                                               HYD_REAL *speedLimit);
 
 /* Parameter accessors for IEC Read/Write Parameter FBs.
  * Return false on out-of-range paramNumber or type mismatch. */

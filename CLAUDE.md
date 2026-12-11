@@ -85,7 +85,7 @@ IEC61131-3 PLC Program (matiec/Beremiz compiled)
   ▼
 ┌─────────────────────────────────────────────┐
 │  IEC Interface Adapter (motion_interface.c) │
-│  - FB instance pool (up to 20 axes)         │
+│  - FB instance pool (up to 16 axes)         │
 │  - Command arbitration with generation      │
 │    counters for multi-FB-per-axis safety    │
 │  - Bidirectional HYD_AXISMOTION channel     │
@@ -194,7 +194,7 @@ From `include/matiec/lib/C/`:
 
 ## Repository Constraints
 
-1. Pump speed is always nonnegative; direction is signaled via `STATE.plannedDirection` — the process layer owns valve actuation
+1. Pump speed is nonnegative except reverse relief: pressure segments (parameter 42) and velocity segments with the pressure-limit brake (parameter 46 > 0) while pressure exceeds the limit; direction is signaled via `STATE.plannedDirection` — the process layer owns valve actuation
 2. `HYD_MotionControlFB_Init()` does full `memset` — resets gains, recipe, runtime state, diagnostics; reload everything after Init
 3. `pressureKp/Ki/Kd` use zero as "not configured" — zero/negative values fall back to legacy defaults; to disable proportional control set `pressureController = HYD_PRESSURE_CONTROLLER_NONE`
 4. `HYD_DiagnosticCriteria_CheckFaultEscalation()` requires `result.severity == WARNING` and `result.triggered == true` from a prior check call — never pass uninitialized result struct

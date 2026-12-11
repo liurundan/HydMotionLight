@@ -1,6 +1,7 @@
 #ifndef HYD_COMMON_TYPES_H
 #define HYD_COMMON_TYPES_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -585,13 +586,13 @@ typedef enum {
     HYD_PARAM_VELOCITY_KP,
     HYD_PARAM_VELOCITY_DEADBAND,
     HYD_PARAM_VELOCITY_CORRECTION_LIMIT,
-    HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN,
-    HYD_PARAM_PUMP_SPEED_LIMIT,
+    HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN,  /* rpm/(L/min); reads effective gain */
+    HYD_PARAM_PUMP_SPEED_LIMIT,         /* rpm; reads effective maximum speed */
     HYD_PARAM_PRESSURE_CONTROLLER_TYPE,
     HYD_PARAM_DEFAULT_TARGET_FLOW,
     HYD_PARAM_USE_SIMULATION,
     HYD_PARAM_PUMP_DISPLACEMENT,        /* mL/rev */
-    HYD_PARAM_PUMP_VOLUMETRIC_EFF,      /* 0~1 */
+    HYD_PARAM_PUMP_VOLUMETRIC_EFF,      /* (0,1] */
     HYD_PARAM_PUMP_MAX_SPEED,           /* rpm */
     HYD_PARAM_CYLINDER_AREA_EXTEND,     /* mm² */
     HYD_PARAM_CYLINDER_AREA_RETRACT,    /* mm² */
@@ -599,6 +600,17 @@ typedef enum {
     HYD_PARAM_KSYS_BAR_PER_RPM,         /* bar/rpm; 0 disables Ksys feedforward */
     HYD_PARAM_HYDRAULIC_RESPONSE_DELAY, /* ms; 0 disables zero-end delay compensation */
     HYD_PARAM_ZERO_END_SETTLE_VELOCITY, /* mm/s; 0 keeps the legacy zero-end settle gate */
+    HYD_PARAM_KQ_BAR_PER_S_RPM,         /* bar/s per rpm; 0 keeps the legacy pressure path */
+    HYD_PARAM_PRESSURE_BRAKE_TIME,      /* ms; 0 uses HYD_THRESH_PRESSURE_PROFILE_BRAKE_TIME_S */
+    HYD_PARAM_PUMP_RIPPLE_ORDER,        /* ripples per pump revolution (integer); 0 disables compensation */
+    HYD_PARAM_PRESSURE_LIMIT_KP,        /* L/min per bar; motion-segment pressure-limit PI, 0 uses HYD_THRESH_PRESSURE_LIMIT_PI_KP */
+    HYD_PARAM_PRESSURE_LIMIT_KI,        /* L/min per (bar*s); motion-segment pressure-limit PI, 0 uses HYD_THRESH_PRESSURE_LIMIT_PI_KI */
+    HYD_PARAM_PRESSURE_RELIEF_SPEED,    /* rpm; reverse pump speed for pressure relief, 0 uses HYD_PRESSURE_RELIEF_SPEED_RATIO x pump speed limit */
+    HYD_PARAM_PRESSURE_NOTCH_HZ,        /* Hz; PI feedback notch centre (spec 2026-12-05 §4.2), model path only (parameter 37 > 0); 0 = off, else [HYD_PRESSURE_NOTCH_MIN_HZ, HYD_PRESSURE_NOTCH_MAX_HZ] */
+    HYD_PARAM_PRESSURE_PUSH_MIN_BAR,    /* bar; pressure push/handover only for targets >= this (spec 2026-12-05 §4.1), 0 = off */
+    HYD_PARAM_PRESSURE_MOTION_MIN_VEL,  /* mm/s; pressure-segment motion flow feed below parameter 44 (docs/data_deg/bug3/105_PI低压模保提速方案.md §3), 0 = off */
+    HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, /* bar; motion-segment pressure-limit braking margin (spec 2026-12-10 §4), 0 = off */
+    HYD_PARAM_PRESSURE_LIMIT_KQ,        /* bar/s per rpm; pressure-limit brake feedforward Kq, 0 uses parameter 37 */
     HYD_PARAM_COUNT
 } HYD_ParameterNumber;
 
@@ -634,16 +646,28 @@ typedef struct {
     HYD_REAL ksysBarPerRpm;              /* bar/rpm; 0 disables Ksys feedforward */
     HYD_REAL responseDelayMs;            /* ms; hydraulic dead time for zero-end braking */
     HYD_REAL zeroEndSettleVelocity;      /* mm/s; zero-end settle gate, 0 = legacy */
+    HYD_REAL kqBarPerSecRpm;             /* bar/s per rpm; 0 keeps the legacy pressure path */
+    HYD_REAL pressureBrakeTimeMs;        /* ms; 0 uses the built-in brake time */
+    HYD_REAL pumpRippleOrder;            /* ripples per pump revolution (integer); 0 disables */
+    HYD_REAL pressureLimitKp;            /* L/min per bar; pressure-limit PI, 0 uses the built-in default */
+    HYD_REAL pressureLimitKi;            /* L/min per (bar*s); pressure-limit PI, 0 uses the built-in default */
+    HYD_REAL pressureReliefSpeedRpm;     /* rpm; reverse relief pump speed, 0 uses the built-in ratio */
+    HYD_REAL pressureNotchHz;            /* Hz; PI feedback notch, 0 = off */
+    HYD_REAL pressurePushMinBar;         /* bar; push/handover gate, 0 = off */
+    HYD_REAL pressureMotionMinVel;       /* mm/s; motion flow feed threshold, 0 = off */
+    HYD_REAL pressureLimitBrakeBar;      /* bar; pressure-limit braking margin, 0 = off */
+    HYD_REAL pressureLimitKq;            /* bar/s per rpm; pressure-limit brake Kq, 0 uses parameter 37 */
 } HYD_MotionFBParams;
 
 /* ============================================================================
  * 泵物理参数配置
  * 用于从物理参数自动推导 flowToPumpSpeedGain 和 pumpSpeedLimit
- * 当 displacementMlRev > 0 时视为有效配置
+ * 有效配置要求排量和最高转速均为有限正数、容积效率在 (0,1]，
+ * 且可推导出有限且为正的增益和流量
  * ============================================================================ */
 typedef struct {
     HYD_REAL displacementMlRev;     /* 泵排量 [mL/rev] */
-    HYD_REAL volumetricEfficiency;  /* 容积效率 [0~1], 典型 0.90~0.95 */
+    HYD_REAL volumetricEfficiency;  /* 容积效率 (0,1], 典型 0.90~0.95 */
     HYD_REAL maxSpeedRpm;           /* 泵最高转速 [rpm] */
 } HYD_PumpConfig;
 
@@ -680,9 +704,26 @@ static inline HYD_REAL HYD_PumpConfig_GetSpeedLimit(const HYD_PumpConfig* cfg) {
     return cfg->maxSpeedRpm;
 }
 
-/* 判断泵配置是否有效（displacement > 0 且 efficiency > 0） */
+/* 完整物理配置必须能够导出有限且为正的增益和流量。 */
 static inline HYD_BOOL HYD_PumpConfig_IsValid(const HYD_PumpConfig* cfg) {
-    return (cfg != NULL && cfg->displacementMlRev > 0.0f && cfg->volumetricEfficiency > 0.0f);
+    HYD_REAL gain;
+    HYD_REAL maxFlow;
+
+    if (cfg == NULL ||
+        !isfinite(cfg->displacementMlRev) || cfg->displacementMlRev <= 0.0f ||
+        !isfinite(cfg->volumetricEfficiency) || cfg->volumetricEfficiency <= 0.0f ||
+        cfg->volumetricEfficiency > 1.0f ||
+        !isfinite(cfg->maxSpeedRpm) || cfg->maxSpeedRpm <= 0.0f) {
+        return false;
+    }
+
+    gain = HYD_PumpConfig_GetFlowToSpeedGain(cfg);
+    if (!isfinite(gain) || gain <= 0.0f) {
+        return false;
+    }
+
+    maxFlow = HYD_PumpConfig_GetSpeedLimit(cfg) / gain;
+    return isfinite(maxFlow) && maxFlow > 0.0f;
 }
 
 /* --- 油缸配置辅助函数 --- */

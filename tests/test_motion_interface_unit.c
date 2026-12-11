@@ -18,6 +18,7 @@
 
 #include "motion_interface.h"
 #include "motion_control.h"
+#include "hyd_config.h"
 #include "recipe_validator.h"
 
 extern HYD_MotionControlFB* __MK_GetPublic_MotionControlFB(int index);
@@ -1829,6 +1830,7 @@ static void test_pressurehandle_does_not_move_non_simulation_feedback(void) {
 }
 
 static void test_pressurehandle_accepts_continuousupdate_and_updates_active_target(void) {
+    const HYD_REAL expectedLimit = 625.0f * (HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100.0f);
     HYD_PRESSUREHANDLE ph;
     HYD_MotionControlFB* fb;
 
@@ -1870,11 +1872,20 @@ static void test_pressurehandle_accepts_continuousupdate_and_updates_active_targ
                "PressureHandle continuous update should update active targetPressure");
     ASSERT_TRUE(fabs(fb->_activeSegment.pressureRampRate - 4.0f) < 0.001f,
                "PressureHandle continuous update should update active pressureRampRate");
-    ASSERT_TRUE(fabs(fb->_activeSegment.maxFlow - 5.0f) < 0.001f,
-               "PressureHandle continuous update should convert 25 percent to 5 L/min");
-    ASSERT_TRUE(fabs(fb->DIRECT_SEGMENT.maxFlow - 5.0f) < 0.001f,
+    ASSERT_TRUE(fabs(fb->_activeSegment.maxFlow - expectedLimit) < 0.001f,
+               "PressureHandle continuous update should convert 25 percent of its pressure mode flow limit");
+    ASSERT_TRUE(fabs(fb->DIRECT_SEGMENT.maxFlow - expectedLimit) < 0.001f,
                "PressureHandle continuous update should persist the converted flow limit");
 
+    IEC_VAL(ph.CONTINUOUSUPDATE) = false;
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 50.0f;
+    __mcl_cmd_PressureHandle(&ph);
+    ASSERT_TRUE(!IEC_VAL(ph.ERROR) &&
+                fabs(fb->_activeSegment.maxFlow - expectedLimit) < 0.001f &&
+                fabs(fb->DIRECT_SEGMENT.maxFlow - expectedLimit) < 0.001f,
+                "Disabled continuous update should preserve both segment limits");
+
+    IEC_VAL(ph.CONTINUOUSUPDATE) = true;
     IEC_VAL(ph.FLOWLIMITPERCENT) = 0.0f;
     __mcl_cmd_PressureHandle(&ph);
 
@@ -1882,10 +1893,21 @@ static void test_pressurehandle_accepts_continuousupdate_and_updates_active_targ
                "PressureHandle continuous update should reject zero flow limit percent");
     ASSERT_TRUE(IEC_VAL(ph.ERRORID) == HYD_DIAG_CODE_COMMAND_NOT_ALLOWED,
                "Rejected continuous update should report command-not-allowed");
-    ASSERT_TRUE(fabs(fb->_activeSegment.maxFlow - 5.0f) < 0.001f,
+    ASSERT_TRUE(fabs(fb->_activeSegment.maxFlow - expectedLimit) < 0.001f,
                "Rejected continuous update should preserve the active flow limit");
-    ASSERT_TRUE(fabs(fb->DIRECT_SEGMENT.maxFlow - 5.0f) < 0.001f,
+    ASSERT_TRUE(fabs(fb->DIRECT_SEGMENT.maxFlow - expectedLimit) < 0.001f,
                "Rejected continuous update should preserve the direct flow limit");
+
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 25.0f;
+    fb->PUMP_SPEED_LIMIT = 0.0f;
+    __mcl_cmd_PressureHandle(&ph);
+
+    ASSERT_TRUE(IEC_VAL(ph.ERROR) &&
+                IEC_VAL(ph.ERRORID) == HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID,
+                "Continuous update should reject zero pump capability");
+    ASSERT_TRUE(fabs(fb->_activeSegment.maxFlow - expectedLimit) < 0.001f &&
+                fabs(fb->DIRECT_SEGMENT.maxFlow - expectedLimit) < 0.001f,
+                "Rejected pump capability should preserve both segment limits");
 }
 
 static void test_pressurehandle_latches_controller_until_next_execute(void) {

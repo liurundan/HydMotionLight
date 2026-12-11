@@ -184,11 +184,13 @@ void HYD_STOP_init__(HYD_STOP *data__, BOOL retain) {
   __INIT_VAR(data__->AXISID,0,retain)
   __INIT_VAR(data__->EXECUTE,__BOOL_LITERAL(FALSE),retain)
   __INIT_VAR(data__->DECELERATION,0,retain)
+  __INIT_VAR(data__->EXPECTEDCOMMANDID,0,retain)
   __INIT_VAR(data__->DONE,__BOOL_LITERAL(FALSE),retain)
   __INIT_VAR(data__->BUSY,__BOOL_LITERAL(FALSE),retain)
   __INIT_VAR(data__->COMMANDABORTED,__BOOL_LITERAL(FALSE),retain)
   __INIT_VAR(data__->ERROR,__BOOL_LITERAL(FALSE),retain)
   __INIT_VAR(data__->ERRORID,0,retain)
+  __INIT_VAR(data__->COMMANDID,0,retain)
   __INIT_VAR(data__->EXECUTE0,__BOOL_LITERAL(FALSE),retain)
   __INIT_VAR(data__->DONE0,__BOOL_LITERAL(FALSE),retain)
   __INIT_VAR(data__->ACTIVE0,__BOOL_LITERAL(FALSE),retain)
@@ -211,7 +213,7 @@ void HYD_STOP_body__(HYD_STOP *data__) {
   __IL_DEFVAR_T __IL_DEFVAR_BACK;
   #define GetFbVar(var,...) __GET_VAR(data__->var,__VA_ARGS__)
   #define SetFbVar(var,val,...) __SET_VAR(data__->,var,__VA_ARGS__,val)
- extern void __mcl_cmd_Stop(HYD_STOP *data__);	__mcl_cmd_Stop(data__);	 
+ extern void __mcl_cmd_Stop_v2(HYD_STOP *data__);	__mcl_cmd_Stop_v2(data__);
   #undef GetFbVar
   #undef SetFbVar
 ;
@@ -846,6 +848,8 @@ void HYD_READSTATUS_init__(HYD_READSTATUS *data__, BOOL retain) {
   __INIT_VAR(data__->PRESSUREREFERENCE,0,retain)
   __INIT_VAR(data__->FLOWREFERENCE,0,retain)
   __INIT_VAR(data__->VELOCITYREFERENCE,0,retain)
+  __INIT_VAR(data__->COMMANDID,0,retain)
+  __INIT_VAR(data__->COMMANDKIND,0,retain)
 }
 
 // Code part
@@ -864,7 +868,7 @@ void HYD_READSTATUS_body__(HYD_READSTATUS *data__) {
   __IL_DEFVAR_T __IL_DEFVAR_BACK;
   #define GetFbVar(var,...) __GET_VAR(data__->var,__VA_ARGS__)
   #define SetFbVar(var,val,...) __SET_VAR(data__->,var,__VA_ARGS__,val)
- extern void __mcl_cmd_ReadStatus(HYD_READSTATUS*); __mcl_cmd_ReadStatus(data__); 
+ extern void __mcl_cmd_ReadStatus_v2(HYD_READSTATUS*); __mcl_cmd_ReadStatus_v2(data__);
   #undef GetFbVar
   #undef SetFbVar
 ;

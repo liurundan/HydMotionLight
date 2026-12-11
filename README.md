@@ -115,13 +115,15 @@ ctest --test-dir out/build/unixgcc -R '^test_hydro_sim_fb$' --output-on-failure
 部署脚本会：
 1. 构建核心运动控制库（不含仿真器）
 2. 复制库文件到 `out/install/embedded_prod/`
-3. 复制必要的头文件
-4. 验证库文件不包含仿真器符号
+3. 复制必要的头文件、`pousHydMotion.xml` 和 `iec/` 中的轴封装源码
+4. 验证库文件不包含仿真器符号，并检查安装包头文件可编译
 5. 生成集成说明文档
 
-> **ABI 兼容要求**：`1.1.0` 的公开控制状态和 PLC 功能块布局已更新
->（`HYD_ABI_VERSION=2`）。升级时必须同时替换静态库和全部头文件、重新生成
-> PLC 代码，并全量重编译应用；禁止将旧对象文件仅重新链接到新静态库。
+> `HYD_ABI_VERSION=4` 更新了核心控制状态及 `HYD_MoveContinuousAbsolute`、`HYD_Stop`、
+> `HYD_ReadStatus` 的 IEC 功能块布局。升级时同步替换静态库和全部头文件，导入同一安装包中的
+> `pousHydMotion.xml`、`iec/ST_HydAxisRef.st`、`iec/FB_HydAxis.st`，重新生成 PLC 代码并全量
+> 重编译应用。ABI 3 XML 生成的封装仍调用兼容入口，沿用原有停车语义。按命令 ID 校验归属的 Stop
+> 依赖同一版本的 XML 和静态库。
 
 **生产版本特点**：
 - 库大小：约 80-100KB（不含仿真器）
@@ -227,6 +229,23 @@ printf("Version: %s\n", config.versionString);
    - `SEGMENT_CHANGED`（段切换脉冲）
 7. 当 `SEGMENT_COMPLETED=true` 时，由工艺层决定是否调用 `HYD_MotionControlFB_NextSegment()`
 8. 需要安全停机时调用 `HYD_MotionControlFB_Abort()`；需要彻底重置时置位 `RESET`
+
+### PLC 位置/速度/压力段停稳与重启
+
+通过 `FB_HydAxis` 启动位置段后，工艺步序可等待 `bSegmentStopped`。零终速位置段自然完成，
+或本实例发出的普通 Stop 确认停稳后，该输出在轴可接受下一条命令时置位。需要提前停车时，发一次
+`bStop` 上升沿并继续等待。确认 `bSegmentStopped` 后，在后续扫描发新的 `bStart` 上升沿，
+两次启动之间至少保持一个扫描的 `bStart=FALSE`。停车期间的启动沿不会排队。
+
+速度段（`HYD_MoveVelocity`）和压力段（`HYD_PressureHandle`）被本实例的 `bStop` 停稳后同样
+置位 `bSegmentStopped`。这两种段的 Stop 仍按整轴停车执行，不带本段编号守卫；轴在 Stop 沿之前
+已被其它命令抢占时不产生本段结果。仿真中压力段 Stop 立即完成，实机需等实测速度判据。
+
+非零终速段到位后仍可继续移动，此时 `bPositionReached` 置位，但 `bSegmentStopped` 保持
+`FALSE`。急停、故障和其他实例抢占也不会产生本位置段的停稳结果。
+
+设计说明见[位置段停稳规范](docs/superpowers/specs/2026-12-07-hydaxis-position-segment-stopped-design.md)
+与[速度/压力段停稳规范](docs/superpowers/specs/2026-12-08-hydaxis-service-segment-stopped-design.md)。
 
 ## 段切换约定
 

@@ -96,9 +96,17 @@ FUNCTION_BLOCK FB_HydAxis
     bPositionReached : BOOL;
     bInVelocity : BOOL;
     bInPressure : BOOL;
+    bPressureLimited : BOOL;   // 速度类段限压 PI 正在接管（实际压力达到 uiPres），工艺层据此判堵转
     bAlarm : BOOL;
     bStandStillOrAllowUpdate : BOOL;
     dwAlarmID : DWORD;
+    bSegmentStopped : BOOL := FALSE;
+  END_VAR
+  VAR CONSTANT
+    cAxisFinished : UINT := 6;   // HYD_STATUS_FINISHED
+    cAxisFault : UINT := 7;      // HYD_STATUS_FAULT
+    cContinuousAbsolute : INT := 2;
+    cStopCommand : INT := 5;
   END_VAR
   VAR
     iStep : INT;
@@ -121,7 +129,30 @@ FUNCTION_BLOCK FB_HydAxis
     rTrigReset : R_TRIG;
     rTrigDone : R_TRIG;
     uiActiveMode : UINT;
+    uiStartMode : UINT;
+    uiSentMode : UINT;
+    uiPrevSentMode : UINT;
     bCmdExecute : BOOL;
+    bRestartPending : BOOL;
+    bMoveRising : BOOL;
+    bMotionAccepted : BOOL;
+    bPositionOwned : BOOL;
+    bZeroEndOwned : BOOL;
+    bStoppedLatched : BOOL;
+    bAxisOK : BOOL;
+    bNaturalComplete : BOOL;
+    bMoveCompleteReceipt : BOOL;
+    bStopStarting : BOOL;
+    bStopReturning : BOOL;
+    bStopForPosition : BOOL;
+    bStopForService : BOOL;
+    udiPositionCommandID : UDINT;
+    udiPositionStopID : UDINT;
+    udiStopExpectedID : UDINT;
+    bPositionTicketCurrent : BOOL;
+    bStopTicketCurrent : BOOL;
+    bSegmentTicketCurrent : BOOL;
+    bStopRefreshTried : BOOL;
     iDir : SINT;
     iMechBaseClass : SINT := 0;
     rPos : REAL;
@@ -322,45 +353,20 @@ FUNCTION_BLOCK FB_HydAxis
   rTrigReset(CLK := bReset);
   rTrigDone(CLK := fbMoveContAbs.InEndVelocity);
 
-  rPos  := UDINT_TO_REAL(udiPos)*0.01;  //位置设定
-  iDir := uiDir;
-
-  // 曲肘轴：段启动沿锁存本段模式与速度标尺。
-  //  百分比模式（MoveContinuousAbsolute）：标尺取目标点泵满流量速度，rEndVel = 目标点处 uiEndSpd% 流量的速度；
-  //  旧模式：标尺取本段区间最坏速比处泵满流量速度（MoveVelocity 始终用旧模式）。
-  IF rTrigStart.Q THEN
-      bScaleOk := TRUE;
-      bFlowPctSeg := bFlowPctMode AND iMechBaseClass = 1 AND uiMode = 1;
-      IF iMechBaseClass = 1 AND (uiMode = 1 OR uiMode = 2) THEN
-          fbMaxVel(AXISID := siAxisId, ENABLE := TRUE,
-                   XFROM := SEL(bFlowPctSeg, stHydAxisRef.rActPosition, rPos),
-                   XTO := SEL(uiMode = 1, stHydAxisRef.rActPosition, rPos),
-                   DIRECTION := iDir);
-          bScaleOk := fbMaxVel.VALID AND NOT fbMaxVel.ERROR;
-          IF bScaleOk THEN
-              rMaxSpeedSeg := fbMaxVel.MAXVELOCITY;
-          END_IF;
+  uiStartMode := 0;
+  bStopStarting := FALSE;
+  bStopReturning := FALSE;
+  IF (iStep = 100) OR (iStep = 105) OR (iStep = 200) THEN
+      CASE uiActiveMode OF
+          1: bFBError := fbMoveContAbs.ERROR; wFBErrorID := fbMoveContAbs.ERRORID;
+          2: bFBError := fbMoveVel.ERROR; wFBErrorID := fbMoveVel.ERRORID;
+          3: bFBError := fbPresHdl.ERROR; wFBErrorID := fbPresHdl.ERRORID;
+      END_CASE;
+      IF bFBError THEN
+          bAlarm := TRUE;
+          dwAlarmID := wFBErrorID;
       END_IF;
   END_IF;
-
-  IF iMechBaseClass = 1 THEN
-      rMaxSpeed := rMaxSpeedSeg;
-  ELSE
-      rMaxSpeed := stHydAxisRef.rMaxSpeed;   // 直压轴保持原标尺
-  END_IF;
-
-  rPres := MAX(UINT_TO_REAL(uiPres), 0.0)*0.1;   //压力设定 bar
-  rVel  := UINT_TO_REAL(uiSpd)*0.1*0.01*rMaxSpeed;  //速度设定（MoveVelocity 与旧模式）
-  IF bFlowPctSeg THEN
-      rPumpFlowPct := LIMIT(0.0, UINT_TO_REAL(uiSpd)*0.1, 100.0);
-      rVelContAbs := SEL(rPumpFlowPct > 0.0, 0.0, rToggleVelCap);   // uiSpd = 0 保持库端拒绝零速
-  ELSE
-      rPumpFlowPct := 0.0;
-      rVelContAbs := rVel;
-  END_IF;
-  rEndVel := UINT_TO_REAL(SEL(bFlowPctSeg, uiEndSpd, MIN(uiEndSpd, uiSpd)))*0.1*0.01*rMaxSpeed;  //终点速度（百分比模式不超过本段流量）
-  rFlowPercent := UINT_TO_REAL(uiSpd)*0.1;
-  rFlowPercent := LIMIT(5, rFlowPercent, 100);
 
   //--- 2. 状态机主逻辑 ---
   CASE iStep OF
@@ -395,6 +401,59 @@ FUNCTION_BLOCK FB_HydAxis
                 SetParameter(36, stHydAxisRef.rZeroEndSettleVelocity);
               END_IF;
 
+              // 压力闭环二自由度（spec 2026-11-23 §7）：参数 34 ksys bar/rpm、37 Kq bar/s/rpm、
+              // 38 制动时间 ms、39 泵每转纹波次数、11/14 PI 增益；0 = 不写，保持库默认（Kq = 0 走旧路径）
+              IF stHydAxisRef.rPressureKsys > 0.0 THEN
+                SetParameter(34, stHydAxisRef.rPressureKsys);
+              END_IF;
+              IF stHydAxisRef.rPressureKq > 0.0 THEN
+                SetParameter(37, stHydAxisRef.rPressureKq);
+              END_IF;
+              IF stHydAxisRef.rPressureBrakeTimeMs > 0.0 THEN
+                SetParameter(38, stHydAxisRef.rPressureBrakeTimeMs);
+              END_IF;
+              IF stHydAxisRef.rPumpRippleOrder > 0.0 THEN
+                SetParameter(39, stHydAxisRef.rPumpRippleOrder);
+              END_IF;
+              IF stHydAxisRef.rPressureKp > 0.0 THEN
+                SetParameter(11, stHydAxisRef.rPressureKp);
+              END_IF;
+              IF stHydAxisRef.rPressureKi > 0.0 THEN
+                SetParameter(14, stHydAxisRef.rPressureKi);
+              END_IF;
+              // 速度段限压 PI（spec 2026-11-26 §5）：参数 40 Kp L/min/bar、41 Ki L/min/(bar·s)；0 = 不写，保持库默认
+              IF stHydAxisRef.rPressureLimitKp > 0.0 THEN
+                SetParameter(40, stHydAxisRef.rPressureLimitKp);
+              END_IF;
+              IF stHydAxisRef.rPressureLimitKi > 0.0 THEN
+                SetParameter(41, stHydAxisRef.rPressureLimitKi);
+              END_IF;
+              IF stHydAxisRef.rPressureReliefSpeedRpm > 0.0 THEN
+                SetParameter(42, stHydAxisRef.rPressureReliefSpeedRpm);
+              END_IF;
+              IF stHydAxisRef.rPressureIntegralLimit > 0.0 THEN
+                SetParameter(16, stHydAxisRef.rPressureIntegralLimit);
+              END_IF;
+              // 锁模高压推进/交接与反馈陷波（spec 2026-12-05）：43 陷波中心 Hz，44 推进门槛 bar；0 = 不写，保持库默认关闭
+              IF stHydAxisRef.rPressureNotchHz > 0.0 THEN
+                SetParameter(43, stHydAxisRef.rPressureNotchHz);
+              END_IF;
+              IF stHydAxisRef.rPressurePushMinBar > 0.0 THEN
+                SetParameter(44, stHydAxisRef.rPressurePushMinBar);
+              END_IF;
+              // 压力段运动流量前馈（docs/data_deg/bug3/105_PI低压模保提速方案.md）：45 运动判定阈值 mm/s，
+              // 目标压力 < 参数 44 且轴沿运动方向运动时补流到本段流量上限；0 = 不写，保持库默认关闭
+              IF stHydAxisRef.rPressureMotionMinVel > 0.0 THEN
+                SetParameter(45, stHydAxisRef.rPressureMotionMinVel);
+              END_IF;
+              // 速度段限压制动交接（spec 2026-12-10 §4.7）：46 制动余量 bar，47 制动前馈 Kq bar/s/rpm（0 = 用参数 37）；
+              // 0 = 不写，保持库默认关闭
+              IF stHydAxisRef.rPressureLimitBrakeBar > 0.0 THEN
+                SetParameter(46, stHydAxisRef.rPressureLimitBrakeBar);
+              END_IF;
+              IF stHydAxisRef.rPressureLimitKq > 0.0 THEN
+                SetParameter(47, stHydAxisRef.rPressureLimitKq);
+              END_IF;
               IF iMechBaseClass = 1 THEN
                 iStep := 1;
               ELSE
@@ -421,62 +480,90 @@ FUNCTION_BLOCK FB_HydAxis
               iStep := 300;
           ELSIF rTrigStop.Q THEN
               iStep := 200;
+              bStopStarting := TRUE;
           ELSIF rTrigReset.Q AND bAlarm THEN
               iStep := 400;
           ELSIF rTrigStart.Q AND uiMode >= 1 AND uiMode <= 3 THEN
-              IF NOT bScaleOk THEN
-                  bAlarm := TRUE; dwAlarmID := fbMaxVel.ERRORID; iStep := 900;
-              ELSE
-                  uiActiveMode := uiMode;
-                  bCmdExecute := TRUE;
-                  iStep := 100;
-              END_IF;
+              uiStartMode := uiMode;
           END_IF;
 
-      100: // 运行中
-          bCmdExecute := TRUE;
-
-          // 1. 错误监测
-          CASE uiActiveMode OF
-              1: bFBError := fbMoveContAbs.ERROR; wFBErrorID := fbMoveContAbs.ERRORID;
-              2: bFBError := fbMoveVel.ERROR; wFBErrorID := fbMoveVel.ERRORID;
-              3: bFBError := fbPresHdl.ERROR; wFBErrorID := fbPresHdl.ERRORID;
-          END_CASE;
-
-          IF bFBError THEN
-              bAlarm := TRUE; dwAlarmID := wFBErrorID; iStep := 900;
-
-          // 2. 段切换触发
-          ELSIF rTrigStart.Q THEN
-              IF NOT bScaleOk THEN
-                  bAlarm := TRUE; dwAlarmID := fbMaxVel.ERRORID; iStep := 900;
-              ELSIF uiMode = uiActiveMode THEN
-                  iStep := 105;
-              ELSIF uiMode >= 1 AND uiMode <= 3 THEN
-                  uiActiveMode := uiMode;
-              END_IF;
-          END_IF;
-
-          // 3. 中断监测
-          IF rTrigEStop.Q THEN iStep := 300;
-          ELSIF rTrigStop.Q THEN iStep := 200;
-          END_IF;
-
-      105: // 运行过渡步
-          bCmdExecute := FALSE;
-          bDone := FALSE;
-          iStep := 100;
-
-      200: // 正常停止
-          IF fbStop.DONE THEN
-              iStep := 10;
+      100, 105: // 运行与同模式换段
+          IF rTrigEStop.Q THEN
+              bRestartPending := FALSE;
+              bCmdExecute := uiPrevSentMode <> 0;
+              iStep := 300;
+          ELSIF rTrigStop.Q THEN
+              bRestartPending := FALSE;
+              bCmdExecute := uiPrevSentMode <> 0;
+              iStep := 200;
+              bStopStarting := TRUE;
+          ELSIF bAlarm THEN
+              bRestartPending := FALSE;
               bCmdExecute := FALSE;
+              iStep := 900;
+          ELSIF iStep = 105 THEN
+              bCmdExecute := FALSE;
+              bDone := FALSE;
+              iStep := 100;
+          ELSIF rTrigStart.Q AND uiMode >= 1 AND uiMode <= 3 THEN
+              uiStartMode := uiMode;
+              IF uiMode = uiActiveMode THEN
+                  bRestartPending := TRUE;
+                  iStep := 105;
+              ELSE
+                  bRestartPending := FALSE;
+              END_IF;
+          ELSIF bRestartPending THEN
+              bCmdExecute := TRUE;
+          END_IF;
+
+      200: // 正常停止：CASE 读上一拍回执，退出时统一调用区才撤销 Execute。
+          IF rTrigEStop.Q THEN
+              bCmdExecute := FALSE;
+              iStep := 300;
           ELSIF fbStop.ERROR THEN
               bAlarm := TRUE; dwAlarmID := fbStop.ERRORID; iStep := 900;
+              bCmdExecute := FALSE;
+          ELSIF bAlarm OR (fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault)) THEN
+              bAlarm := TRUE; iStep := 900;
+              bCmdExecute := FALSE;
+          ELSIF fbStop.CommandAborted THEN
+              bStoppedLatched := FALSE;
+              bStopForPosition := FALSE;
+              bStopForService := FALSE;
+              bStopReturning := TRUE;
+              bCmdExecute := FALSE;
+              iStep := 10;
+          ELSIF fbStop.Done AND fbHYD_ReadStatus.Valid THEN
+              IF bStopForPosition AND bZeroEndOwned AND (fbStop.CommandID = 0) AND bPositionTicketCurrent
+                  AND NOT bStoppedLatched AND (iAxisState = cAxisFinished)
+                  AND (uiPrevSentMode = 1) AND NOT bStopRefreshTried THEN
+                  // Stop 首拍已 Done，允许仍为高的原 Move 再读一次自己的完成记录。
+                  bStopRefreshTried := TRUE;
+              ELSE
+                  IF bStopForPosition AND (iAxisState = cAxisFinished) AND
+                      ((bStopTicketCurrent AND (fbStop.CommandID = udiPositionStopID))
+                       OR ((fbStop.CommandID = 0) AND bZeroEndOwned AND bPositionTicketCurrent
+                           AND (uiPrevSentMode = 0))) THEN
+                      bStoppedLatched := TRUE;
+                  END_IF;
+                  // 速度/压力段由本次 Stop 停稳：位置段归属为空，但票与轴状态同样成立才锁存。
+                  IF bStopForService AND (iAxisState = cAxisFinished) AND bStopTicketCurrent
+                      AND (fbStop.CommandID = udiPositionStopID) THEN
+                      bStoppedLatched := TRUE;
+                  END_IF;
+                  bPositionOwned := FALSE;
+                  bZeroEndOwned := FALSE;
+                  bStopForPosition := FALSE;
+                  bStopForService := FALSE;
+                  bStopReturning := TRUE;
+                  bCmdExecute := FALSE;
+                  iStep := 10;
+              END_IF;
           END_IF;
 
       300: // 急停
-          IF fbEStop.DONE OR fbEStop.ERROR THEN
+          IF fbEStop.DONE OR fbEStop.ERROR OR fbEStop.CommandAborted THEN
               bAlarm := TRUE; dwAlarmID := 16#0000FFFF; iStep := 900;
               bCmdExecute := FALSE;
           END_IF;
@@ -503,6 +590,59 @@ FUNCTION_BLOCK FB_HydAxis
 
   END_CASE;
 
+  rPos  := UDINT_TO_REAL(udiPos)*0.01;  //位置设定
+  iDir := uiDir;
+
+  // 曲肘轴：在仲裁通过的外部 Start 沿锁存本段模式与速度标尺。
+  //  百分比模式（MoveContinuousAbsolute）：标尺取目标点泵满流量速度，rEndVel = 目标点处 uiEndSpd% 流量的速度；
+  //  旧模式：标尺取本段区间最坏速比处泵满流量速度（MoveVelocity 始终用旧模式）。
+  IF uiStartMode <> 0 THEN
+      bScaleOk := TRUE;
+      bFlowPctSeg := bFlowPctMode AND iMechBaseClass = 1 AND uiStartMode = 1;
+      IF iMechBaseClass = 1 AND (uiStartMode = 1 OR uiStartMode = 2) THEN
+          fbMaxVel(AXISID := siAxisId, ENABLE := TRUE,
+                   XFROM := SEL(bFlowPctSeg, stHydAxisRef.rActPosition, rPos),
+                   XTO := SEL(uiStartMode = 1, stHydAxisRef.rActPosition, rPos),
+                   DIRECTION := iDir);
+          bScaleOk := fbMaxVel.VALID AND NOT fbMaxVel.ERROR;
+          IF bScaleOk THEN
+              rMaxSpeedSeg := fbMaxVel.MAXVELOCITY;
+          END_IF;
+      END_IF;
+      IF bScaleOk THEN
+          uiActiveMode := uiStartMode;
+          bCmdExecute := TRUE;
+          IF iStep <> 105 THEN
+              iStep := 100;
+          END_IF;
+      ELSE
+          bAlarm := TRUE;
+          dwAlarmID := fbMaxVel.ERRORID;
+          bRestartPending := FALSE;
+          bCmdExecute := FALSE;
+          iStep := 900;
+      END_IF;
+  END_IF;
+
+  IF iMechBaseClass = 1 THEN
+      rMaxSpeed := rMaxSpeedSeg;
+  ELSE
+      rMaxSpeed := stHydAxisRef.rMaxSpeed;   // 直压轴保持原标尺
+  END_IF;
+
+  rPres := MAX(UINT_TO_REAL(uiPres), 0.0)*0.1;   //压力设定 bar
+  rVel  := UINT_TO_REAL(uiSpd)*0.1*0.01*rMaxSpeed;  //速度设定（MoveVelocity 与旧模式）
+  IF bFlowPctSeg THEN
+      rPumpFlowPct := LIMIT(0.0, UINT_TO_REAL(uiSpd)*0.1, 100.0);
+      rVelContAbs := SEL(rPumpFlowPct > 0.0, 0.0, rToggleVelCap);   // uiSpd = 0 保持库端拒绝零速
+  ELSE
+      rPumpFlowPct := 0.0;
+      rVelContAbs := rVel;
+  END_IF;
+  rEndVel := UINT_TO_REAL(SEL(bFlowPctSeg, uiEndSpd, MIN(uiEndSpd, uiSpd)))*0.1*0.01*rMaxSpeed;  //终点速度（百分比模式不超过本段流量）
+  rFlowPercent := UINT_TO_REAL(uiSpd)*0.1;
+  rFlowPercent := LIMIT(5, rFlowPercent, 100);
+
   //--- 3. 底层 FB 统一调用区 ---
   rCycle := rCycle + rCycleTimeMs * 0.001;
   fbHYD_SetAxisFeedback(
@@ -515,9 +655,15 @@ FUNCTION_BLOCK FB_HydAxis
        TIMESTAMP := rCycle
   );
 
+  uiSentMode := 0;
+  IF bCmdExecute THEN
+      uiSentMode := uiActiveMode;
+  END_IF;
+  bMoveRising := (uiSentMode = 1) AND (uiPrevSentMode <> 1);
+
   fbMoveContAbs(
       AXISID := siAxisId,
-      EXECUTE := (uiActiveMode = 1) AND bCmdExecute,
+      EXECUTE := uiSentMode = 1,
       POSITION := rPos,
       VELOCITY := rVelContAbs,
       ENDVELOCITY := rEndVel,
@@ -532,13 +678,13 @@ FUNCTION_BLOCK FB_HydAxis
   );
 
   fbMoveVel(
-      AXISID := siAxisId, EXECUTE := (uiActiveMode = 2) AND bCmdExecute,
+      AXISID := siAxisId, EXECUTE := uiSentMode = 2,
       CONTINUOUSUPDATE := TRUE, VELOCITY := rVel,
       ACCELERATION := UINT_TO_REAL(uiAcc), DECELERATION := UINT_TO_REAL(uiDec), JERK := 0.0, DIRECTION := iDir, BUFFERMODE := 0,PRESSURELIMIT := rPres);
 
   fbPresHdl(
       AXISID := siAxisId,
-      EXECUTE := (uiActiveMode = 3) AND bCmdExecute,
+      EXECUTE := uiSentMode = 3,
       CONTINUOUSUPDATE := TRUE,
       PRESSURE := rPres,
       PRESSURERAMPRATE := UINT_TO_REAL(uiPressureAccTime),
@@ -546,19 +692,61 @@ FUNCTION_BLOCK FB_HydAxis
       FLOWLIMITPERCENT:=rFlowPercent,
       BUFFERMODE := 0);
 
+  bMotionAccepted := FALSE;
+  IF uiSentMode <> uiPrevSentMode THEN
+      CASE uiSentMode OF
+          1: bMotionAccepted := fbMoveContAbs.Busy AND NOT fbMoveContAbs.Error AND (fbMoveContAbs.CommandID <> 0);
+          2: bMotionAccepted := fbMoveVel.Busy AND NOT fbMoveVel.Error;
+          3: bMotionAccepted := fbPresHdl.Busy AND NOT fbPresHdl.Error;
+      END_CASE;
+  END_IF;
+  // 本拍若因新的 Start 进入 105，保留下一次同模式换段。
+  IF bMotionAccepted THEN
+      bRestartPending := (iStep = 105);
+      IF bMoveRising THEN
+          udiPositionCommandID := fbMoveContAbs.CommandID;
+      ELSE
+          udiPositionCommandID := 0;
+      END_IF;
+      udiPositionStopID := 0;
+      bPositionOwned := bMoveRising;
+      bZeroEndOwned := bPositionOwned AND (ABS(rEndVel) <= 0.001);
+      bStoppedLatched := FALSE;
+  END_IF;
+
   IF iStep = 200 THEN
-      fbStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := UINT_TO_REAL(uiDec));
+      IF bStopStarting THEN
+          // Move 先于本次 Stop 轮询，已丢失的归属不能转给 Stop。
+          bStopForPosition := bPositionOwned AND NOT bStoppedLatched
+              AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+          // Move 先于 Stop 轮询：Busy 说明本实例的速度/压力段仍在轴上，没有被别的命令抢走。
+          bStopForService := ((uiActiveMode = 2) AND fbMoveVel.Busy AND NOT fbMoveVel.Error)
+              OR ((uiActiveMode = 3) AND fbPresHdl.Busy AND NOT fbPresHdl.Error);
+          // 抢占可撤销本段完成资格，仍保留最后一次位置段编号，防止迟到的 Stop 停掉其它命令。
+          udiStopExpectedID := udiPositionCommandID;
+          IF udiPositionStopID <> 0 THEN
+              udiStopExpectedID := udiPositionStopID;
+          END_IF;
+          bStopRefreshTried := FALSE;
+      END_IF;
+      fbStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := UINT_TO_REAL(uiDec),
+             EXPECTEDCOMMANDID := udiStopExpectedID);
+      IF bStopStarting AND (bStopForPosition OR bStopForService) AND fbStop.Busy THEN
+          udiPositionStopID := fbStop.CommandID;
+      END_IF;
   ELSE
       fbStop(AXISID := siAxisId, EXECUTE := FALSE, DECELERATION := UINT_TO_REAL(uiDec));
   END_IF;
 
   IF iStep = 300 THEN
-      fbEStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := rEmergencyStopTimeMs);
+      fbEStop(AXISID := siAxisId, EXECUTE := TRUE, DECELERATION := rEmergencyStopTimeMs, EXPECTEDCOMMANDID := 0);
   ELSE
       fbEStop(AXISID := siAxisId, EXECUTE := FALSE, DECELERATION := rEmergencyStopTimeMs);
   END_IF;
 
   IF iStep = 400 THEN
+      udiPositionCommandID := 0;
+      udiPositionStopID := 0;
       fbReset(AXISID := siAxisId, EXECUTE := TRUE);
   ELSE
       fbReset(AXISID := siAxisId, EXECUTE := FALSE);
@@ -576,10 +764,50 @@ FUNCTION_BLOCK FB_HydAxis
   END_IF;
 
   fbHYD_ReadStatus(  AXISID := siAxisId,  ENABLE := TRUE, STATE => iAxisState, PRESSUREREFERENCE=>rPressureRef, FLOWREFERENCE=>rFlowRef, VELOCITYREFERENCE=>rVeloctityRef );
+  bPressureLimited := fbHYD_ReadStatus.VALID AND fbHYD_ReadStatus.PRESSURELIMITACTIVE AND (iStep = 100 OR iStep = 105);
 
+  // 如果退出 200 的本拍读到故障，不允许在空闲步接受下一条命令。
+  IF bStopReturning AND fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault) THEN
+      bAlarm := TRUE;
+      iStep := 900;
+  END_IF;
   stHydAxisRef.iStep := iStep;
 
   //--- 4. 状态输出汇总 ---
+  bAxisOK := fbHYD_ReadStatus.Valid AND (iAxisState <> cAxisFault) AND NOT bAlarm;
+  bPositionTicketCurrent := fbHYD_ReadStatus.Valid AND (udiPositionCommandID <> 0)
+      AND (fbHYD_ReadStatus.COMMANDKIND = cContinuousAbsolute) AND (fbHYD_ReadStatus.COMMANDID = udiPositionCommandID);
+  bStopTicketCurrent := fbHYD_ReadStatus.Valid AND (udiPositionStopID <> 0)
+      AND (fbHYD_ReadStatus.COMMANDKIND = cStopCommand) AND (fbHYD_ReadStatus.COMMANDID = udiPositionStopID);
+  bSegmentTicketCurrent := ((udiPositionStopID = 0) AND bPositionTicketCurrent) OR bStopTicketCurrent;
+  bMoveCompleteReceipt := (uiSentMode = 1) AND (fbMoveContAbs.CommandID = udiPositionCommandID)
+      AND fbMoveContAbs.PositionReached AND fbMoveContAbs.InEndVelocity AND NOT fbMoveContAbs.Busy
+      AND NOT fbMoveContAbs.CommandAborted AND NOT fbMoveContAbs.Error;
+  // 有效状态与已完成回执矛盾时，轴已有其它命令，之后的 FINISHED 不能恢复本段。
+  IF bAlarm OR (fbHYD_ReadStatus.Valid AND (iAxisState = cAxisFault))
+      OR (iStep <> 10 AND iStep <> 100 AND iStep <> 105 AND iStep <> 200)
+      OR fbMoveContAbs.Error OR fbMoveVel.Error OR fbPresHdl.Error OR fbStop.Error
+      OR fbStop.CommandAborted
+      OR (((iStep <> 200) OR bStopStarting OR (udiPositionStopID = 0)) AND fbMoveContAbs.CommandAborted)
+      OR ((bPositionOwned OR bStoppedLatched) AND fbHYD_ReadStatus.Valid AND NOT bSegmentTicketCurrent)
+      OR ((bStoppedLatched OR bMoveCompleteReceipt) AND bAxisOK AND (iAxisState <> cAxisFinished)) THEN
+      bStopForPosition := FALSE;
+      bStopForService := FALSE;
+      bPositionOwned := FALSE;
+      bZeroEndOwned := FALSE;
+      bStoppedLatched := FALSE;
+  END_IF;
+
+  // 到位和终速到达可先置位，定位块释放 Busy 后才确认本次自然完成。
+  bNaturalComplete := bAxisOK AND (iAxisState = cAxisFinished) AND bPositionOwned AND bZeroEndOwned
+      AND bPositionTicketCurrent AND NOT bStoppedLatched AND bMoveCompleteReceipt
+      AND ((iStep <> 200) OR (bStopForPosition AND (udiPositionStopID = 0)));
+  IF bNaturalComplete THEN
+      bStoppedLatched := TRUE;
+  END_IF;
+  bSegmentStopped := bStoppedLatched AND bAxisOK AND bSegmentTicketCurrent AND (iAxisState = cAxisFinished)
+      AND NOT bRestartPending AND ((iStep = 10) OR (iStep = 100));
+
   IF iStep = 10 THEN
       bBusy := FALSE;
       bDone := FALSE;
@@ -611,4 +839,5 @@ FUNCTION_BLOCK FB_HydAxis
   END_IF;
 
   bStandStillOrAllowUpdate := NOT bBusy OR ( iStep = 100 OR iStep = 105 );
+  uiPrevSentMode := uiSentMode;
 END_FUNCTION_BLOCK

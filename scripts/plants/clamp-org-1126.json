@@ -1,0 +1,57 @@
+{
+  "name": "clamp-org-1126 (clamp at 0 mm, the lock-up position)",
+  "ksys": 3.771,
+  "kq_p": [
+    10.0,
+    20.0,
+    25.0,
+    45.0,
+    60.0,
+    80.0
+  ],
+  "kq_fwd": [
+    2.133,
+    3.097,
+    1.514,
+    1.838,
+    2.034,
+    1.956
+  ],
+  "kq_rev": [
+    2.133,
+    3.097,
+    1.514,
+    1.838,
+    2.034,
+    1.956
+  ],
+  "kq_max": 2.212,
+  "kq_pq": 1.0,
+  "kq_hi": 2.165,
+  "servo_dead_ms": 4,
+  "servo_tau_ms": 1.0,
+  "slip_p": 23.1,
+  "slip_cc": 4.85,
+  "note": "docs/2026-12-01-clamp-pressure-pi-tuning.md; ident --json, then slip/resonance --update, pressure_loop_sim.py calibrate/resonance --write",
+  "g": 20.0,
+  "line_l_p": [
+    10.0,
+    40.0
+  ],
+  "line_l": [
+    0.0,
+    0.0
+  ],
+  "line_lag_ms": 4,
+  "kq_margin": "table",
+  "robust_ksys": [
+    3.5,
+    4.1
+  ],
+  "displacement_cc": 50.0,
+  "slip_rearm_bar": 5.0,
+  "res_fp": 45.5,
+  "res_zp": 0.09,
+  "res_fz": 21.6,
+  "servo_acc_rpm_s": 23600.0
+}

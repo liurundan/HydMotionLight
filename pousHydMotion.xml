@@ -297,6 +297,7 @@
 								<REAL />
 							</type>
 						</variable>
+						<variable name="EXPECTEDCOMMANDID"><type><UDINT /></type></variable>
 					</inputVars>
 					<outputVars>
 						<variable name="DONE">
@@ -324,6 +325,7 @@
 								<WORD />
 							</type>
 						</variable>
+						<variable name="COMMANDID"><type><UDINT /></type></variable>
 					</outputVars>
 					<localVars>
 						<variable name="Execute0">
@@ -350,7 +352,7 @@
 				</interface>
 				<body>
 					<ST>
-						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_Stop(HYD_STOP *data__);	__mcl_cmd_Stop(data__);	 }}	]]></xhtml:p>
+						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_Stop_v2(HYD_STOP *data__);	__mcl_cmd_Stop_v2(data__);	 }}	]]></xhtml:p>
 					</ST>
 				</body>
 			</pou>
@@ -625,6 +627,7 @@
 						<variable name="COMMANDABORTED"><type><BOOL /></type></variable>
 						<variable name="ERROR"><type><BOOL /></type></variable>
 						<variable name="ERRORID"><type><WORD /></type></variable>
+						<variable name="COMMANDID"><type><UDINT /></type></variable>
 					</outputVars>
 					<localVars>
 						<variable name="EXECUTE0"><type><BOOL /></type></variable>
@@ -635,7 +638,7 @@
 					</localVars>
 				</interface>
 				<body>
-					<ST><![CDATA[{{ extern void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE*); __mcl_cmd_MoveContinuousAbsolute(data__); }} ]]></ST>
+					<ST><![CDATA[{{ extern void __mcl_cmd_MoveContinuousAbsolute_v2(HYD_MOVECONTINUOUSABSOLUTE*); __mcl_cmd_MoveContinuousAbsolute_v2(data__); }} ]]></ST>
 				</body>
 			</pou>
 			<pou name="HYD_MoveVelocity" pouType="functionBlock">
@@ -926,7 +929,7 @@
 				<body>
 					<ST><![CDATA[{{ extern void __mcl_cmd_PressureHandle(HYD_PRESSUREHANDLE*); __mcl_cmd_PressureHandle(data__); }} ]]></ST>
 				</body>
-				<documentation><![CDATA[This Function Block commands pressure closed control. FLOWLIMITPERCENT is the pressure-segment flow cap as a percentage of 20 L/min; valid range is (0,100], default 100. ]]></documentation>
+				<documentation><![CDATA[This Function Block commands closed-loop pressure control. The mode forward flow cap in L/min is the effective pump capacity times HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100 (build default 100, range (0,100]). FLOWLIMITPERCENT in (0,100] scales that cap for this command. The IEC initial value 100 uses the whole mode cap. CONTINUOUSUPDATE allows changes during the active command. ]]></documentation>
 			</pou>
 			<pou name="HYD_CreateMotion" pouType="functionBlock">
 				<interface>
@@ -1027,7 +1030,7 @@
 						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_CreateMotion(HYD_CREATEMOTION*); __mcl_cmd_CreateMotion(data__); }} ]]></xhtml:p>
 					</ST>
 				</body>
-				<documentation><![CDATA[This allocates a simulation Axis, for testing.One axis per instanciated FB.]]></documentation>
+				<documentation><![CDATA[Allocates one axis per FB. FLOW_TO_PUMPSPEED is in rpm/(L/min) and PUMPSPEED_LIMIT in rpm, with IEC initial values 20 and 1800. Native C callers supplying 0/0 use the library defaults. A positive gain with zero speed limit disables pump output. Complete valid physical calibration (parameters 28, 29, 30) takes precedence over the gain and speed pair.]]></documentation>
 			</pou>
 			<pou name="HYD_ConfigureToggleMechanism" pouType="functionBlock">
 				<interface>
@@ -1349,14 +1352,16 @@
 						<variable name="PRESSUREREFERENCE"><type><REAL /></type></variable>
 						<variable name="FLOWREFERENCE"><type><REAL /></type></variable>
 						<variable name="VELOCITYREFERENCE"><type><REAL /></type></variable>
+						<variable name="COMMANDID"><type><UDINT /></type></variable>
+						<variable name="COMMANDKIND"><type><INT /></type></variable>
 					</outputVars>
 				</interface>
 				<body>
 					<ST>
-						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_ReadStatus(HYD_READSTATUS*); __mcl_cmd_ReadStatus(data__); }} ]]></xhtml:p>
+						<xhtml:p><![CDATA[{{ extern void __mcl_cmd_ReadStatus_v2(HYD_READSTATUS*); __mcl_cmd_ReadStatus_v2(data__); }} ]]></xhtml:p>
 					</ST>
 				</body>
-				<documentation><![CDATA[get axis status from motion.]]></documentation>
+				<documentation><![CDATA[Reads axis status. With HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY enabled, MAXFLOW reports pump hardware capacity in L/min from the last applicable control cycle. It returns 0 in the default build.]]></documentation>
 			</pou>
 			<pou name="HYD_ReadError" pouType="functionBlock">
 				<interface>
@@ -1514,6 +1519,7 @@
 				<body>
 					<ST><![CDATA[{{ extern void __mcl_cmd_ReadParameter(HYD_READPARAMETER*); __mcl_cmd_ReadParameter(data__); }}]]></ST>
 				</body>
+				<documentation><![CDATA[Parameters 23/24 read the effective pump gain and speed limit. Parameters 28/29/30 read the stored physical calibration values.]]></documentation>
 			</pou>
 			<pou name="HYD_WriteParameter" pouType="functionBlock">
 				<interface>
@@ -1537,6 +1543,7 @@
 				<body>
 					<ST><![CDATA[{{ extern void __mcl_cmd_WriteParameter(HYD_WRITEPARAMETER*); __mcl_cmd_WriteParameter(data__); }}]]></ST>
 				</body>
+				<documentation><![CDATA[Write pump calibration on EXECUTE rising edges after axis creation and before commanding motion. Parameters 23 and 24 set gain [rpm/(L/min), positive] and speed limit [rpm, nonnegative]. Parameters 28, 29 and 30 set displacement [mL/rev, positive], volumetric efficiency in (0,1], and maximum speed [rpm, positive]. A complete valid physical calibration overrides 23/24 and blocks writes to them. Pump calibration writes require an idle, ready, done or aborted axis with no active, stopping or pending command.]]></documentation>
 			</pou>
 			<pou name="HYD_ReadBoolParameter" pouType="functionBlock">
 				<interface>

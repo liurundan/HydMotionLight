@@ -257,8 +257,11 @@ typedef HYD_REAL HYD_TIME;
  * rebuild all objects against the headers shipped with the static library.
  * ABI 3 (2026-11-18): the HYD_MoveContinuousAbsolute IEC layout gained
  * PUMPFLOWPERCENT; PLC projects must be regenerated from the new
- * pousHydMotion.xml. */
-#define HYD_ABI_VERSION 3
+ * pousHydMotion.xml.
+ * ABI 4 (2026-12-07): command ownership adds core state and fields to the
+ * HYD_MoveContinuousAbsolute, HYD_Stop, and HYD_ReadStatus IEC layouts.
+ * Regenerate PLC code using the matching pousHydMotion.xml. */
+#define HYD_ABI_VERSION 4
 
 /* 构建时间戳 */
 #ifdef HYD_VERSION_BUILD_TIME
@@ -435,38 +438,259 @@ typedef HYD_REAL HYD_TIME;
  * 原值：motion_control.c:2096 `0.30`，已 f-typed 与同组 _MAG 常量保持一致。 */
 #define HYD_THRESH_PRESSURE_CEILING_FAULT_ESCALATION_S 0.30f
 
+/* --- Pressure closed-loop forward flow cap --- */
+
+/* Percentage of effective pump flow capacity, in (0, 100]. */
+#ifdef HYD_PRESSURE_HANDLE_BASE_MAX_FLOW
+#error "Migrate the old L/min limit to HYD_PRESSURE_MODE_MAX_FLOW_PERCENT"
+#endif
+#ifndef HYD_PRESSURE_MODE_MAX_FLOW_PERCENT
+#define HYD_PRESSURE_MODE_MAX_FLOW_PERCENT 100.0f
+#endif
+
+/* 压力段名义保压前馈（src/motion_control.c；docs/data_deg/bug3/105_PI低压模保提速方案.md §4）。
+ * 配置了 ksys（参数 34）时前馈取参考压力下的泄漏流量 r/(ksys·G)；未辨识 ksys 的轴
+ * 沿用 2026-09 上机经验值：段流量（截到本段流量上限）的该比例。单位：无量纲。 */
+#ifndef HYD_PRESSURE_LEGACY_FF_FLOW_RATIO
+    #define HYD_PRESSURE_LEGACY_FF_FLOW_RATIO (1.0f / 3.5f)
+#endif
+
 /* --- 压力限制保护阈值（src/output_limiter.c） --- */
 
-/* 压力限制比例增益：超压比例 overRatio 时的输出缩减系数。
- * scale = 1.0 - Kp * overRatio
- * 例：Kp=3.0, 超压10% → scale = 1.0 - 3.0*0.1 = 0.7（输出降至70%）
- * 取保守值避免振荡，实际整定时可适当增大。
- * 单位：无量纲。 */
-#define HYD_THRESH_PRESSURE_LIMIT_KP             3.0f
+/* 速度段限压 PI（spec 2026-11-26 §4–§5）：Q = min(Q_v, Kp·(Plim − P) + I)，
+ * 压力环未被选中时 I 跟踪上一拍实际执行流量。参数 40/41 为 0 时用下列默认值。
+ * 按油阀全关 Kq = 3.2 bar/s/rpm、G = 20 rpm/(L/min)、fc = 10 Hz 设计：
+ * Kp = 2π·fc/(Kq·G) ≈ 1.0，Ki = Kp·2π·fc/4 ≈ 16（Ti ≈ 64 ms）。
+ * 同一泵上任何轴的 Kq 都不高于油阀全关值，所以默认值对所有轴稳定。 */
+#define HYD_THRESH_PRESSURE_LIMIT_PI_KP          1.0f   /* L/min per bar */
+#define HYD_THRESH_PRESSURE_LIMIT_PI_KI          16.0f  /* L/min per (bar·s) */
 
-/* 压力限制最小缩放比：比例限速的下限。
- * 位置/速度段没有压力限幅故障升级；压力明显高于限制时允许将正向流量
- * 降到零，避免在堵转状态下持续憋压。单位：无量纲 [0, 1]。 */
-#define HYD_THRESH_PRESSURE_LIMIT_MIN_SCALE      0.0f
+/* 速度段限压制动点交接（spec 2026-12-10 §4.2），参数 46 > 0 时启用。 */
 
-/* 压力限幅释放回差比例。限压状态只有在压力低于
- * maxPressure * (1 - ratio) 后才解除，避免限制点附近反复进出。 */
-#define HYD_THRESH_PRESSURE_LIMIT_HYSTERESIS_RATIO 0.02f
+/* 参考轨迹制动减速度。单位：bar/s²。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_BRAKE_DECEL
+    #define HYD_THRESH_PRESSURE_LIMIT_BRAKE_DECEL 8000.0f
+#endif
 
-/* 限压状态下输出恢复速率，单位 1/s。压力下降后逐步恢复流量，避免
- * 在限制点附近一次性恢复满流量再次把压力推过上限。 */
-#define HYD_THRESH_PRESSURE_LIMIT_SCALE_RELEASE_RATE 2.0f
+/* 参考轨迹在制动曲线允许范围内的最低爬升速率。单位：bar/s。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_REF_MIN_RATE
+    #define HYD_THRESH_PRESSURE_LIMIT_REF_MIN_RATE 50.0f
+#endif
 
-/* 限压解除后的快速恢复速率，单位 1/s。实际压力已低于释放阈值
- * maxPressure*(1-回差比例) 时使用，避免压力早已卸荷仍按慢速率爬坡
- * （实测：压力段切到低限压位置段后泵速爬坡 500ms）。仍处于回差带内时
- * 沿用 HYD_THRESH_PRESSURE_LIMIT_SCALE_RELEASE_RATE 防振荡。 */
-#define HYD_THRESH_PRESSURE_LIMIT_SCALE_FAST_RELEASE_RATE 10.0f
+/* 螺杆速度一阶低通系数。无量纲。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_VEL_ALPHA
+    #define HYD_THRESH_PRESSURE_LIMIT_VEL_ALPHA 0.1f
+#endif
+
+/* 速度链路重新被选中且 P < Plim − 此值时回到待命。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_REARM_BAR
+    #define HYD_THRESH_PRESSURE_LIMIT_REARM_BAR 5.0f
+#endif
+
+/* 段末判断需要的最低螺杆速度。单位：mm/s。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_GUARD_MIN_VEL
+    #define HYD_THRESH_PRESSURE_LIMIT_GUARD_MIN_VEL 1.0f
+#endif
+
+/* 对外限压标志置位门槛：P ≥ Plim − 此值。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_LIMIT_REACHED_BAR
+    #define HYD_THRESH_PRESSURE_LIMIT_REACHED_BAR 2.0f
+#endif
 
 /* Retained for source compatibility with older integrations. Process
  * pressure limiting no longer escalates these timers to a library fault. */
 #define HYD_THRESH_PRESSURE_LIMIT_DEBOUNCE_S     0.20f
 #define HYD_THRESH_PRESSURE_LIMIT_FAULT_ESCALATION_S  1.0f
+
+/* --- 压力闭环二自由度结构（src/ramp_controller.c、src/pressure_controller.c、
+ *     src/motion_control.c；spec 2026-11-23 §4.2–§4.4） --- */
+
+/* η：参考轨迹速率上限只占可用流量的这一比例，余量留给反馈。
+ * v_rise = η·Kq_f·max(Qmax − Pt/R_f, r·Qmax)，v_fall = η·Kq_f·max(|Qrev| + Pt/R_f, r·Qmax)。
+ * 单位：无量纲。 */
+#ifndef HYD_THRESH_PRESSURE_PROFILE_RATE_MARGIN
+    #define HYD_THRESH_PRESSURE_PROFILE_RATE_MARGIN 0.6f
+#endif
+
+/* 上式中的 r：保压流量接近 Qmax 时，速率上限不低于 r·Qmax 对应的速率。
+ * 单位：无量纲（相对 Qmax）。 */
+#ifndef HYD_THRESH_PRESSURE_PROFILE_MIN_FLOW_RATIO
+    #define HYD_THRESH_PRESSURE_PROFILE_MIN_FLOW_RATIO 0.1f
+#endif
+
+/* 参数 38 PRESSURE_BRAKE_TIME 为 0 时的制动时间：减速度 = 速率上限 / 该时间。
+ * 单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_PROFILE_BRAKE_TIME_S
+    #define HYD_THRESH_PRESSURE_PROFILE_BRAKE_TIME_S 0.12f
+#endif
+
+/* 参数 38 允许写入的上限。单位：ms。 */
+#ifndef HYD_MAX_PRESSURE_BRAKE_TIME_MS
+    #define HYD_MAX_PRESSURE_BRAKE_TIME_MS 2000.0f
+#endif
+
+/* 反馈误差用的参考延迟拍数（1 拍 = 1 ms），与“MA3 + 伺服起步”的回路延迟匹配，
+ * 前馈正常起效时反馈不抢油。整数，数组维度。 */
+#ifndef HYD_PRESSURE_REF_DELAY_SAMPLES
+    #define HYD_PRESSURE_REF_DELAY_SAMPLES 12
+#endif
+
+/* --- 目标压力为 0 的最大速率卸压（src/pressure_controller.c、src/motion_control.c；
+ *     docs/data_deg/inject-org-1126，2026-11-30） ---
+ * 段目标 < HYD_THRESH_PRESSURE_ZERO_TARGET_BAR 时不走参考轨迹和 PI：以卸压反转流量
+ * 全速卸压，压力降到 DUMP_END 后在 DUMP_FADE 内线性淡出到 0，之后保持 0，压力回升
+ * 超过 DUMP_REARM 才再次卸压（不在低压区来回启停，避免继电器式振荡）。 */
+
+/* 视为“目标压力为 0”的上限。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_ZERO_TARGET_BAR
+    #define HYD_THRESH_PRESSURE_ZERO_TARGET_BAR 0.1f
+#endif
+
+/* 全速卸压结束压力。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_DUMP_END_BAR
+    #define HYD_THRESH_PRESSURE_DUMP_END_BAR 1.0f
+#endif
+
+/* 卸压结束后反转流量的淡出时间，避免油泵急停在压力传感器上造成的冲击。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_DUMP_FADE_S
+    #define HYD_THRESH_PRESSURE_DUMP_FADE_S 0.04f
+#endif
+
+/* 卸压完成后压力回升超过此值才再次卸压。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_DUMP_REARM_BAR
+    #define HYD_THRESH_PRESSURE_DUMP_REARM_BAR 5.0f
+#endif
+
+/* 参数 42 PRESSURE_RELIEF_SPEED 为 0 时的卸压反转转速 = 该比例 × 泵转速上限。
+ * 单位：无量纲。 */
+#ifndef HYD_PRESSURE_RELIEF_SPEED_RATIO
+    #define HYD_PRESSURE_RELIEF_SPEED_RATIO 0.16f
+#endif
+
+/* --- PI 反馈陷波（src/notch_filter.c；spec 2026-12-05 §4.2） ---
+ * N(s) = (s² + 2·ζn·ω·s + ω²)/(s² + 2·ζd·ω·s + ω²)，双线性变换并在中心频率预畸变。
+ * ζn 决定中心深度（0.05 ≈ −23 dB），ζd 决定宽度。只进入模型路径 PI 的误差。 */
+#ifndef HYD_PRESSURE_NOTCH_DEPTH_ZETA
+    #define HYD_PRESSURE_NOTCH_DEPTH_ZETA 0.05f
+#endif
+#ifndef HYD_PRESSURE_NOTCH_WIDTH_ZETA
+    #define HYD_PRESSURE_NOTCH_WIDTH_ZETA 0.7f
+#endif
+
+/* 参数 43 允许的中心频率（0 = 关闭）。单位：Hz。 */
+#ifndef HYD_PRESSURE_NOTCH_MIN_HZ
+    #define HYD_PRESSURE_NOTCH_MIN_HZ 20.0f
+#endif
+#ifndef HYD_PRESSURE_NOTCH_MAX_HZ
+    #define HYD_PRESSURE_NOTCH_MAX_HZ 200.0f
+#endif
+
+/* --- 压力推进/交接（src/pressure_controller.c、src/motion_control.c；spec 2026-12-05 §4.1） ---
+ * 参数 44 > 0 且段目标 ≥ 参数 44 时启用。推进期间输出本段流量上限，积分保持，参考贴住实测。
+ * 当 T − P ≤ v·Td + v²/(2·BRAKE_DECEL) + MARGIN 时交接，Td = HYD_PRESSURE_REF_DELAY_SAMPLES × 1 ms。 */
+
+/* 推进判据专用的压力变化率一阶滤波系数（τ ≈ 9.5 ms）。不借用参数 19：IEC 路径默认
+ * 0.5，叠加实测噪声后最坏 t100 达 1009 ms。无量纲。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA
+    #define HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA 0.1f
+#endif
+
+/* 交接后参考轨迹的减速度下限。单位：bar/s²。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_BRAKE_DECEL
+    #define HYD_THRESH_PRESSURE_PUSH_BRAKE_DECEL 15000.0f
+#endif
+
+/* 交接余量。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_MARGIN_BAR
+    #define HYD_THRESH_PRESSURE_PUSH_MARGIN_BAR 3.0f
+#endif
+
+/* 再次进入推进：参考 − 实测 超过该值。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_LAG_BAR
+    #define HYD_THRESH_PRESSURE_PUSH_LAG_BAR 5.0f
+#endif
+
+/* 再次进入推进所需的连续拍数（1–255）。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS
+    #define HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS 15
+#endif
+
+/* 再次进入推进时，压力变化率须低于该值，表示压力被机构吃住。单位：bar/s。 */
+#ifndef HYD_THRESH_PRESSURE_PUSH_STALL_RATE
+    #define HYD_THRESH_PRESSURE_PUSH_STALL_RATE 200.0f
+#endif
+
+/* --- 压力段运动流量前馈（src/pressure_controller.c、src/motion_control.c；
+ *     docs/data_deg/bug3/105_PI低压模保提速方案.md §3） ---
+ * 参数 45 > 0、参数 44 > 0 且段目标 < 参数 44 时启用（模型路径、非推进、非卸压）。
+ * 预测压力 P + max(dP/dt, 0)·Td ≤ T − MARGIN 且轴沿驱动方向的位置变化率 ≥ 参数 45 时，
+ * 前馈份额 s 在 RAMP 时间内升到 1，泵流量补到本段流量上限；预测压力越线的当拍 s = 0。
+ * dP/dt 与推进判据共用，Td = HYD_PRESSURE_REF_DELAY_SAMPLES × 1 ms。 */
+
+/* 切断余量：预测压力高于 T − MARGIN 即撤出前馈。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_MOTION_MARGIN_BAR
+    #define HYD_THRESH_PRESSURE_MOTION_MARGIN_BAR 1.5f
+#endif
+
+/* 份额 s 从 0 到 1 的渐入时间，也是停止运动后的慢退时间。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_MOTION_RAMP_S
+    #define HYD_THRESH_PRESSURE_MOTION_RAMP_S 0.05f
+#endif
+
+/* 运动判据用的位置变化率一阶滤波时间常数。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_MOTION_RATE_TAU_S
+    #define HYD_THRESH_PRESSURE_MOTION_RATE_TAU_S 0.01f
+#endif
+
+/* --- 泵轴角同步纹波补偿（src/pressure_ripple_comp.c；spec 2026-11-23 §4.5） --- */
+
+/* LMS 学习速率。单位：1/s。 */
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_MU
+    #define HYD_THRESH_PRESSURE_RIPPLE_MU 4.0f
+#endif
+
+/* 次级通道模型里的纯延迟。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_PATH_DELAY_S
+    #define HYD_THRESH_PRESSURE_RIPPLE_PATH_DELAY_S 0.006f
+#endif
+
+/* 低于该泵转速不学习。单位：rpm。 */
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_MIN_RPM
+    #define HYD_THRESH_PRESSURE_RIPPLE_MIN_RPM 3.0f
+#endif
+
+/* |误差| 不小于该值时不学习。单位：bar。 */
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_MAX_ERROR
+    #define HYD_THRESH_PRESSURE_RIPPLE_MAX_ERROR 3.0f
+#endif
+
+/* 参考静止并且反馈有效持续该时间后，才开始学习和淡入。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_HOLD_S
+    #define HYD_THRESH_PRESSURE_RIPPLE_HOLD_S 0.05f
+#endif
+
+/* 输出淡入 / 淡出时间。单位：s。 */
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_FADE_IN_S
+    #define HYD_THRESH_PRESSURE_RIPPLE_FADE_IN_S 0.05f
+#endif
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_FADE_OUT_S
+    #define HYD_THRESH_PRESSURE_RIPPLE_FADE_OUT_S 0.02f
+#endif
+
+/* 每阶补偿流量幅值上限。单位：L/min。 */
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_MAX_FLOW
+    #define HYD_THRESH_PRESSURE_RIPPLE_MAX_FLOW 1.5f
+#endif
+
+/* 2N 阶频率不低于该值时淡出且不学习（采样 1 kHz，相位模型失真）。单位：Hz。 */
+#ifndef HYD_THRESH_PRESSURE_RIPPLE_MAX_FREQ_HZ
+    #define HYD_THRESH_PRESSURE_RIPPLE_MAX_FREQ_HZ 100.0f
+#endif
+
+/* 参数 39 PUMP_RIPPLE_ORDER 允许写入的上限（整数）。 */
+#ifndef HYD_MAX_PUMP_RIPPLE_ORDER
+    #define HYD_MAX_PUMP_RIPPLE_ORDER 64
+#endif
 
 /* --- 软限位保护阈值（src/output_limiter.c） --- */
 
@@ -480,7 +704,14 @@ typedef HYD_REAL HYD_TIME;
 #define HYD_THRESH_SOFT_LIMIT_FAULT_DEBOUNCE_S   0.50f
 
 
-#define HYD_MAX_AXIS_MOTION  20 /* 最大液压轴数量，包括合模、射胶、顶出、座台、中子等 */
+#define HYD_MAX_AXIS_MOTION  16 /* 最大液压轴数量，包括合模、射胶、顶出、座台、中子等；20 → 16 腾出 .motionAlgoSection 空间（spec 2026-12-10 U3） */
+
+/* STM32 目标上 .motionAlgoSection 的容量（motion_interface.c 把
+ * HYD_MotionControlFB_inst[HYD_MAX_AXIS_MOTION] 放在该段）。63 KB = 64,512 B。
+ * 主机端由 tests/test_fb_pool_budget.c 以 -fshort-enums 守护（spec 2026-12-05 §5）。 */
+#ifndef HYD_MOTION_ALGO_SECTION_BYTES
+#define HYD_MOTION_ALGO_SECTION_BYTES (63U * 1024U)
+#endif
 
 #ifndef HYD_MAX_TOGGLE_MECHANISMS
 #define HYD_MAX_TOGGLE_MECHANISMS HYD_MAX_AXIS_MOTION

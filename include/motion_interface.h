@@ -30,7 +30,7 @@
  *   HYD_MOVECONTINUOUSABSOLUTE.PRESSURELIMIT,
  *   HYD_MOVEVELOCITY.PRESSURELIMIT,
  *   HYD_PRESSUREHANDLE.PRESSURE / PRESSURERAMPRATE (ms). PressureHandle's
- *   FLOWLIMITPERCENT is a separate percentage of its 20 L/min base limit.
+ *   FLOWLIMITPERCENT scales the pressure mode forward flow cap.
  *   HYD_SETAXISFEEDBACK.ACT_PRESSURE,
  *   HYD_READSIMFEEDBACK.PRESSURE.
  * The IEC adapter passes pressure values in bar and ramp time in ms; the
@@ -162,11 +162,14 @@ typedef struct {
   __DECLARE_VAR(SINT,AXISID)
   __DECLARE_VAR(BOOL,EXECUTE)
   __DECLARE_VAR(REAL,DECELERATION)
+  /* Zero stops the selected axis. A nonzero ID must match after the internal scan. */
+  __DECLARE_VAR(UDINT,EXPECTEDCOMMANDID)
   __DECLARE_VAR(BOOL,DONE)
   __DECLARE_VAR(BOOL,BUSY)
   __DECLARE_VAR(BOOL,COMMANDABORTED)
   __DECLARE_VAR(BOOL,ERROR)
   __DECLARE_VAR(WORD,ERRORID)
+  __DECLARE_VAR(UDINT,COMMANDID)
 
   // FB private variables - TEMP, private and located variables
   __DECLARE_VAR(BOOL,EXECUTE0)
@@ -280,6 +283,7 @@ typedef struct {
   __DECLARE_VAR(BOOL,COMMANDABORTED)
   __DECLARE_VAR(BOOL,ERROR)
   __DECLARE_VAR(WORD,ERRORID)
+  __DECLARE_VAR(UDINT,COMMANDID)
 
   __DECLARE_VAR(BOOL,EXECUTE0)
   __DECLARE_VAR(BOOL,INENDVELOCITY0)
@@ -359,7 +363,8 @@ typedef struct {
   /* Pressure target transition time in milliseconds, zero defaults to 20 milliseconds. */
   __DECLARE_VAR(REAL,PRESSURERAMPRATE)
   __DECLARE_VAR(REAL,DURATION)
-  /* Percentage of the PressureHandle 20 L/min process cap; (0,100], default 100. */
+  /* Percentage of the pressure mode forward flow cap, in (0,100]. IEC initial
+   * value 100 uses the whole mode cap. Native C callers set it explicitly. */
   __DECLARE_VAR(REAL,FLOWLIMITPERCENT)
   __DECLARE_VAR(INT,BUFFERMODE)
   __DECLARE_VAR(BOOL,INPRESSURE)
@@ -386,6 +391,9 @@ typedef struct {
   __DECLARE_VAR(BOOL,EN)
   __DECLARE_VAR(BOOL,ENO)
   __DECLARE_VAR(BOOL,USE_RECIPE)
+  /* Pump gain [rpm/(L/min)] and speed limit [rpm]. IEC initial values: 20/1800.
+   * Native C 0/0 uses those library defaults. Positive gain with zero speed
+   * limit disables output. Complete valid physical calibration takes precedence. */
   __DECLARE_VAR(REAL,FLOW_TO_PUMPSPEED)
   __DECLARE_VAR(REAL,PUMPSPEED_LIMIT)
   __DECLARE_VAR(BOOL,USE_SIMULATION)
@@ -583,6 +591,8 @@ typedef struct {
   __DECLARE_VAR(REAL,VELOCITYRATIO)
   __DECLARE_VAR(WORD,MECHANISMCONFIGVERSION)
   __DECLARE_VAR(REAL,REQUESTEDFLOW)
+  /* Pump hardware capacity [L/min] from the last applicable control cycle with
+   * HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY enabled. Zero in the default build. */
   __DECLARE_VAR(REAL,MAXFLOW)
   __DECLARE_VAR(REAL,MAXTEMPLATEVELOCITY)
   __DECLARE_VAR(REAL,EFFECTIVECYLINDERGAIN)
@@ -595,6 +605,8 @@ typedef struct {
   __DECLARE_VAR(REAL,PRESSUREREFERENCE)
   __DECLARE_VAR(REAL,FLOWREFERENCE)
   __DECLARE_VAR(REAL,VELOCITYREFERENCE)
+  __DECLARE_VAR(UDINT,COMMANDID)
+  __DECLARE_VAR(INT,COMMANDKIND)
 
   // FB private variables - TEMP, private and located variables
 
@@ -757,11 +769,14 @@ extern void __mcl_cmd_ReadToggleMechanism(HYD_READTOGGLEMECHANISM *data__);
 extern void __mcl_cmd_ReadMaxTemplateVelocity(HYD_READMAXTEMPLATEVELOCITY *data__);
 extern void __mcl_cmd_LoadProfile(HYD_LOADPROFILE *data__);
 extern void __mcl_cmd_MoveProfile(HYD_MOVEPROFILE *data__);
-extern void __mcl_cmd_Stop(HYD_STOP *data__);
+/* Recompiled C clients use V2 layouts. The original symbols serve V1 PLC binaries. */
+#define __mcl_cmd_Stop __mcl_cmd_Stop_v2
+extern void __mcl_cmd_Stop_v2(HYD_STOP *data__);
 extern void __mcl_cmd_Hold(HYD_HOLD *data__);
 extern void __mcl_cmd_Resume(HYD_RESUME *data__);
 extern void __mcl_cmd_MoveAbsolute(HYD_MOVEABSOLUTE *data__);
-extern void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__);
+#define __mcl_cmd_MoveContinuousAbsolute __mcl_cmd_MoveContinuousAbsolute_v2
+extern void __mcl_cmd_MoveContinuousAbsolute_v2(HYD_MOVECONTINUOUSABSOLUTE *data__);
 extern void __mcl_cmd_Reset(HYD_RESET *data__);
 extern void __mcl_cmd_MoveVelocity(HYD_MOVEVELOCITY *data__);
 extern void __mcl_cmd_PressureHandle(HYD_PRESSUREHANDLE *data__);
@@ -769,7 +784,8 @@ extern void __mcl_cmd_SetAxisFeedback(HYD_SETAXISFEEDBACK *data__);
 extern void __mcl_cmd_SetPumpFeedback(HYD_SETPUMPFEEDBACK *data__);
 extern void __mcl_cmd_GetPumpRequest(HYD_GETPUMPREQUEST *data__);
 
-extern void __mcl_cmd_ReadStatus(HYD_READSTATUS* data__);
+#define __mcl_cmd_ReadStatus __mcl_cmd_ReadStatus_v2
+extern void __mcl_cmd_ReadStatus_v2(HYD_READSTATUS* data__);
 extern void __mcl_cmd_ReadError(HYD_READERROR* data__);
 extern void __mcl_cmd_ReadSimFeedback(HYD_READSIMFEEDBACK* data__);
 extern void __mcl_cmd_ReadDebug(HYD_READDEBUG* data__);

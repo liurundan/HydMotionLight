@@ -1,7 +1,9 @@
 #include "motion_interface.h"
 #include "segment_limits.h"
 #include "motion_time.h"
+#include "pump_converter.h"
 #include "toggle_mechanism_pool.h"
+#include <stddef.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -11,7 +13,7 @@
  * ====================================================================== */
 static HYD_REAL dfCycleTime = 0.001f;  /* 默认周期时间，单位秒；可通过外部接口调整以适配不同PLC扫描周期 */
 
-// 全局静态运动控制数组，STM32指定专用内存段，Win32走默认内存,aligned(8)
+// 全局静态运动控制数组，STM32指定专用内存段,最大63KB，Win32走默认内存,aligned(8)
 static
 #if defined(__GNUC__)
 __attribute__((section(".motionAlgoSection"), aligned(8)))
@@ -28,7 +30,6 @@ static HYD_AxisSlotState HYD_AxisSlots[HYD_MAX_AXIS_MOTION];
 static HYD_UINT16 HYD_FrameworkGeneration;
 
 static const HYD_REAL HYD_CONTABS_DIRECTION_VELOCITY_THRESHOLD = 0.01f;
-static const HYD_REAL HYD_PRESSURE_HANDLE_BASE_MAX_FLOW = 20.0f;
 static const HYD_REAL HYD_SIM_PRESSURE_CREEP_VELOCITY = 1.0f;
 static const HYD_REAL HYD_SIM_PRESSURE_CREEP_MAX_STROKE = 500.0f;
 
@@ -594,13 +595,14 @@ static HYD_BOOL resolvePressureLimit(HYD_REAL requestedLimit,
     return true;
 }
 
-/* PressureHandle is intentionally based on its fixed 20 L/min process
- * envelope. The IEC percentage is converted once here; the core only sees
- * absolute L/min through HYD_MotionSegment.maxFlow. */
-static HYD_BOOL resolvePressureHandleFlowLimit(HYD_REAL requestedPercent,
+/* Convert the command percentage to absolute L/min at the IEC boundary. */
+static HYD_BOOL resolvePressureHandleFlowLimit(const HYD_MotionControlFB* fb,
+                                               HYD_REAL requestedPercent,
                                                HYD_REAL* resolvedLimit,
                                                IEC_WORD* errorId)
 {
+    HYD_REAL maxFlow;
+
     if (resolvedLimit == NULL || !isfinite(requestedPercent) ||
         requestedPercent <= 0.0f || requestedPercent > 100.0f) {
         if (errorId != NULL) {
@@ -609,7 +611,15 @@ static HYD_BOOL resolvePressureHandleFlowLimit(HYD_REAL requestedPercent,
         return false;
     }
 
-    *resolvedLimit = HYD_PRESSURE_HANDLE_BASE_MAX_FLOW * requestedPercent / 100.0f;
+    maxFlow = HYD_MotionControlFB_GetPressureModeMaxFlow(fb) * (requestedPercent / 100.0f);
+    if (!isfinite(maxFlow) || maxFlow <= 0.0f) {
+        if (errorId != NULL) {
+            *errorId = (IEC_WORD)HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID;
+        }
+        return false;
+    }
+
+    *resolvedLimit = maxFlow;
     return true;
 }
 
@@ -712,7 +722,7 @@ static HYD_BOOL applyPressureHandleLiveUpdate(HYD_MotionControlFB* fb,
         return true;
     }
 
-    if (!resolvePressureHandleFlowLimit(__GET_VAR(data__->FLOWLIMITPERCENT),
+    if (!resolvePressureHandleFlowLimit(fb, __GET_VAR(data__->FLOWLIMITPERCENT),
                                         &maxFlow,
                                         errorId)) {
         return false;
@@ -981,11 +991,20 @@ static void rollbackCreateTransaction(HYD_CREATEMOTION *data__,
     __SET_VAR(data__->, ERRORID, , (IEC_WORD)diagnostic);
 }
 
-static void initializeCreatedAxis(HYD_CREATEMOTION *data__, int axisIndex,
+static HYD_BOOL initializeCreatedAxis(HYD_CREATEMOTION *data__, int axisIndex,
                                   HYD_MechanismType mechanismType,
                                   HYD_UINT8 mechanismSlot)
 {
     HYD_MotionControlFB *fb = &HYD_MotionControlFB_inst[axisIndex];
+
+    HYD_REAL gain = __GET_VAR(data__->FLOW_TO_PUMPSPEED);
+    HYD_REAL speedLimit = __GET_VAR(data__->PUMPSPEED_LIMIT);
+
+    if ((gain != 0.0f || speedLimit != 0.0f) &&
+        !HYD_PumpConverter_ValidateConfig(gain, speedLimit, NULL)) {
+        rollbackCreateTransaction(data__, HYD_DIAG_CODE_RUNTIME_CONFIG_INVALID);
+        return false;
+    }
 
     HYD_MotionControlFB_Init(fb);
     fb->_index = (HYD_UINT8)axisIndex;
@@ -1000,10 +1019,15 @@ static void initializeCreatedAxis(HYD_CREATEMOTION *data__, int axisIndex,
     fb->FB_STATE = HYD_FB_STATE_IDLE;
     fb->USE_RECIPE = __GET_VAR(data__->USE_RECIPE);
     fb->_configuredUseRecipe = fb->USE_RECIPE;
-    fb->FLOW_TO_PUMP_SPEED_GAIN = __GET_VAR(data__->FLOW_TO_PUMPSPEED);
-    fb->PUMP_SPEED_LIMIT = __GET_VAR(data__->PUMPSPEED_LIMIT);
+    if (gain != 0.0f) {
+        fb->FLOW_TO_PUMP_SPEED_GAIN = gain;
+        fb->PUMP_SPEED_LIMIT = speedLimit;
+        fb->_params.flowToPumpSpeedGain = gain;
+        fb->_params.pumpSpeedLimit = speedLimit;
+    }
     fb->_useSimulation = __GET_VAR(data__->USE_SIMULATION);
     fb->_useFixedCycleTime = true;
+    return true;
 }
 
 static void completeCreateTransaction(HYD_CREATEMOTION *data__, int axisIndex)
@@ -1065,9 +1089,9 @@ void __mcl_cmd_CreateMotion(HYD_CREATEMOTION *data__)
                   (IEC_USINT)HYD_TOGGLE_VALIDATION_NONE);
 
         if (mechanismType == HYD_MECHANISM_DIRECT) {
-            initializeCreatedAxis(data__, reservedAxis, mechanismType,
-                                  HYD_TOGGLE_SLOT_NONE);
-            completeCreateTransaction(data__, reservedAxis);
+            if (initializeCreatedAxis(data__, reservedAxis, mechanismType, HYD_TOGGLE_SLOT_NONE)) {
+                completeCreateTransaction(data__, reservedAxis);
+            }
             return;
         }
 
@@ -1151,9 +1175,10 @@ void __mcl_cmd_CreateMotion(HYD_CREATEMOTION *data__)
     HYD_ToggleMechanismPool_ReleaseValidation((HYD_UINT8)token);
     __SET_VAR(data__->, _VALIDATION_TOKEN, ,
               (IEC_USINT)HYD_TOGGLE_VALIDATION_NONE);
-    initializeCreatedAxis(data__, (int)axisIndex,
-                          HYD_MECHANISM_FIVE_POINT_TOGGLE, (HYD_UINT8)slot);
-    completeCreateTransaction(data__, (int)axisIndex);
+    if (initializeCreatedAxis(data__, (int)axisIndex,
+                              HYD_MECHANISM_FIVE_POINT_TOGGLE, (HYD_UINT8)slot)) {
+        completeCreateTransaction(data__, (int)axisIndex);
+    }
 }
 
 static HYD_BOOL toggleConfigurationStateAllowed(
@@ -1746,88 +1771,99 @@ void __mcl_cmd_MoveProfile(HYD_MOVEPROFILE *data__)
  * Stop (Direct模式) 命令实现
  * ====================================================================== */
 
-void __mcl_cmd_Stop(HYD_STOP *data__)
+static void executeStop(HYD_STOP *data__, HYD_BOOL trackOwner)
 {
     IEC_BOOL execute = __GET_VAR(data__->EXECUTE);
-    IEC_BOOL execRising = execute && !__GET_VAR(data__->EXECUTE0);
+    IEC_BOOL rising = execute && !__GET_VAR(data__->EXECUTE0);
     IEC_SINT axisIndex = __GET_VAR(data__->AXISID);
+    HYD_MotionControlFB *fb;
+    uint32_t expected;
+    uint32_t previousEpoch;
 
-    if (!axisIndexIsAllocated(axisIndex))
-    {
-        __SET_VAR(data__->, ERROR, , true);
-        __SET_VAR(data__->, ERRORID, , (IEC_WORD)HYD_DIAG_CODE_START_CONTEXT_INVALID);
-        __SET_VAR(data__->, EXECUTE0, , execute);
-        return;
-    }
-
-    HYD_MotionControlFB* fb = &HYD_MotionControlFB_inst[axisIndex];
-    IEC_BOOL isPending = __GET_VAR(data__->_PENDING);
-
-    if (!execute)
-    {
-        __SET_VAR(data__->, DONE, , false);
+    __SET_VAR(data__->, EXECUTE0, , execute);
+    if (!execute || rising || !axisIndexIsAllocated(axisIndex)) {
+        __SET_VAR(data__->, COMMANDID, , 0U);
         __SET_VAR(data__->, COMMANDABORTED, , false);
+        __SET_VAR(data__->, DONE, , false);
+        __SET_VAR(data__->, BUSY, , false);
         __SET_VAR(data__->, ERROR, , false);
         __SET_VAR(data__->, ERRORID, , (IEC_WORD)0);
-        __SET_VAR(data__->, BUSY, , false);
         __SET_VAR(data__->, _PENDING, , false);
-        __SET_VAR(data__->, EXECUTE0, , execute);
+    }
+    if (!axisIndexIsAllocated(axisIndex)) {
+        __SET_VAR(data__->, ERROR, , true);
+        __SET_VAR(data__->, ERRORID, , (IEC_WORD)HYD_DIAG_CODE_START_CONTEXT_INVALID);
+        return;
+    }
+    if (!execute) {
         return;
     }
 
-    if (execRising)
-    {
+    fb = &HYD_MotionControlFB_inst[axisIndex];
+    if (rising) {
         if (!HYD_IsValidMotionTimeMs(__GET_VAR(data__->DECELERATION))) {
             __SET_VAR(data__->, ERROR, , true);
             __SET_VAR(data__->, ERRORID, , (IEC_WORD)HYD_DIAG_CODE_COMMAND_NOT_ALLOWED);
-            __SET_VAR(data__->, EXECUTE0, , execute);
             return;
         }
         HYD_MotionControlFB_Scan(fb);
-
-        if (directStopCanCompleteImmediately(fb)) {
-            __SET_VAR(data__->, DONE, , true);
-            __SET_VAR(data__->, BUSY, , false);
-            __SET_VAR(data__->, EXECUTE0, , execute);
+        expected = __GET_VAR(data__->EXPECTEDCOMMANDID);
+        previousEpoch = fb->_executionId;
+        if (expected != 0U && HYD_MotionControlFB_GetDirectCommandId(fb) != expected) {
+            __SET_VAR(data__->, COMMANDABORTED, , true);
             return;
         }
-
-        HYD_MotionControlFB_Stop(fb,
-                                 fb->AXIS_REF.timestamp,
-                                 HYD_NormalizeMotionTimeMs(__GET_VAR(data__->DECELERATION)));
+        if (directStopCanCompleteImmediately(fb)) {
+            __SET_VAR(data__->, DONE, , true);
+            return;
+        }
+        if (!HYD_MotionControlFB_Stop(fb, fb->AXIS_REF.timestamp,
+                                      HYD_NormalizeMotionTimeMs(__GET_VAR(data__->DECELERATION)))) {
+            __SET_VAR(data__->, ERROR, , true);
+            __SET_VAR(data__->, ERRORID, , commandFailureErrorId(fb));
+            return;
+        }
         HYD_MotionControlFB_Cycle(fb);
-
+        if (fb->_directOwnerKind != HYD_DIRECT_CMD_STOP ||
+            fb->_executionId == previousEpoch || fb->_directOwnerTicket == 0U) {
+            __SET_VAR(data__->, ERROR, , true);
+            __SET_VAR(data__->, ERRORID, , commandFailureErrorId(fb));
+            return;
+        }
+        __SET_VAR(data__->, COMMANDID, , fb->_executionId);
         __SET_VAR(data__->, _PENDING, , true);
         __SET_VAR(data__->, BUSY, , true);
-        __SET_VAR(data__->, DONE, , false);
-        __SET_VAR(data__->, COMMANDABORTED, , false);
-        __SET_VAR(data__->, EXECUTE0, , execute);
         return;
     }
 
-    if (isPending)
-    {
-        if (HYD_MotionControlFB_IsError(fb))
-        {
-            __SET_VAR(data__->, ERROR, , true);
-            __SET_VAR(data__->, ERRORID, , (IEC_WORD)fb->ERROR_ID);
-            __SET_VAR(data__->, BUSY, , false);
-            __SET_VAR(data__->, _PENDING, , false);
-        }
-        else if (HYD_MotionControlFB_GetDirectOwnerKind(fb) == HYD_DIRECT_CMD_STOP &&
-                 HYD_MotionControlFB_GetDirectSessionState(fb) == HYD_DIRECT_SESSION_DONE)
-        {
-            __SET_VAR(data__->, DONE, , true);
-            __SET_VAR(data__->, BUSY, , false);
-            __SET_VAR(data__->, _PENDING, , false);
-        }
-        else
-        {
-            __SET_VAR(data__->, BUSY, , true);
-        }
+    if (!__GET_VAR(data__->_PENDING)) {
+        return;
     }
+    if (trackOwner &&
+        (fb->_directOwnerKind != HYD_DIRECT_CMD_STOP ||
+         fb->_executionId != __GET_VAR(data__->COMMANDID))) {
+        __SET_VAR(data__->, COMMANDABORTED, , true);
+        __SET_VAR(data__->, DONE, , false);
+    } else if (!trackOwner && fb->_directOwnerKind != HYD_DIRECT_CMD_STOP) {
+        /* V1 path: a new command preempted this Stop while it was decelerating. */
+        __SET_VAR(data__->, COMMANDABORTED, , true);
+        __SET_VAR(data__->, DONE, , false);
+    } else if (HYD_MotionControlFB_IsError(fb)) {
+        __SET_VAR(data__->, ERROR, , true);
+        __SET_VAR(data__->, ERRORID, , (IEC_WORD)fb->ERROR_ID);
+    } else if (fb->_directOwnerKind == HYD_DIRECT_CMD_STOP &&
+               fb->_directSessionState == HYD_DIRECT_SESSION_DONE) {
+        __SET_VAR(data__->, DONE, , true);
+    } else {
+        return;
+    }
+    __SET_VAR(data__->, BUSY, , false);
+    __SET_VAR(data__->, _PENDING, , false);
+}
 
-    __SET_VAR(data__->, EXECUTE0, , execute);
+void __mcl_cmd_Stop_v2(HYD_STOP *data__)
+{
+    executeStop(data__, true);
 }
 
 void __mcl_cmd_Hold(HYD_HOLD *data__)
@@ -2218,14 +2254,23 @@ void __mcl_cmd_MoveAbsolute(HYD_MOVEABSOLUTE *data__)
  * MoveContinuousAbsolute (Direct模式) 命令实现
  * ====================================================================== */
 
-void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__)
+static void executeContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__, HYD_BOOL trackOwner)
 {
     IEC_BOOL execute = __GET_VAR(data__->EXECUTE);
     IEC_BOOL execRising = execute && !__GET_VAR(data__->EXECUTE0);
     IEC_SINT axisIndex = __GET_VAR(data__->AXISID);
 
+    if (execRising || !execute || !axisIndexIsAllocated(axisIndex)) {
+        __SET_VAR(data__->, COMMANDID, , 0U);
+    }
     if (!axisIndexIsAllocated(axisIndex))
     {
+        __SET_VAR(data__->, _PENDING, , false);
+        __SET_VAR(data__->, _EXEC_ID, , (IEC_WORD)0);
+        __SET_VAR(data__->, BUSY, , false);
+        __SET_VAR(data__->, POSITIONREACHED, , false);
+        __SET_VAR(data__->, INENDVELOCITY, , false);
+        __SET_VAR(data__->, COMMANDABORTED, , false);
         __SET_VAR(data__->, ERROR, , true);
         __SET_VAR(data__->, ERRORID, , (IEC_WORD)HYD_DIAG_CODE_START_CONTEXT_INVALID);
         __SET_VAR(data__->, EXECUTE0, , execute);
@@ -2275,8 +2320,6 @@ void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__)
             __SET_VAR(data__->, EXECUTE0, , execute);
             return;
         }
-
-        fb->USE_RECIPE = false;
 
         requestedDirection = mapPlcOpenDirection(__GET_VAR(data__->DIRECTION));
         requestedEndDirection =
@@ -2366,6 +2409,8 @@ void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__)
             return;
         }
 
+        fb->USE_RECIPE = false;
+        __SET_VAR(data__->, COMMANDID, , fb->_executionId);
         __SET_VAR(data__->, _PENDING, , startResult != HYD_DIRECT_START_STARTED);
         __SET_VAR(data__->, _EXEC_ID, , (IEC_WORD)HYD_MotionControlFB_GetDirectOwnerTicket(fb));
         __SET_VAR(data__->, BUSY, , true);
@@ -2400,22 +2445,30 @@ void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__)
 
     if (myExecId != 0)
     {
-        if (directExecutionWasCompleted(fb, myExecId,
-                                        HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE)) {
+        IEC_UDINT commandId = __GET_VAR(data__->COMMANDID);
+        HYD_BOOL completed = trackOwner
+            ? fb->_directCompletedTicket.ticket == commandId &&
+              fb->_directCompletedTicket.kind == HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE
+            : directExecutionWasCompleted(fb, myExecId,
+                                          HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE);
+        if (completed) {
             __SET_VAR(data__->, BUSY, , false);
-            __SET_VAR(data__->, POSITIONREACHED, ,
-                      fb->_directContinuousAbsolute.positionReachedLatched ? true : false);
-            __SET_VAR(data__->, INENDVELOCITY, ,
-                      fb->_directContinuousAbsolute.inEndVelocityLatched ? true : false);
+            __SET_VAR(data__->, POSITIONREACHED, , fb->_directCompletedTicket.positionReached);
+            __SET_VAR(data__->, INENDVELOCITY, , fb->_directCompletedTicket.inEndVelocity);
             __SET_VAR(data__->, COMMANDABORTED, , false);
             __SET_VAR(data__->, _EXEC_ID, , (IEC_WORD)0);
-        } else if (directExecutionWasPreempted(fb, myExecId, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE) ||
-            directExecutionLostOwnership(fb, myExecId, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE)) {
+        } else if ((trackOwner && fb->_executionId != commandId) ||
+                   (!trackOwner && directExecutionWasPreempted(fb, myExecId, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE)) ||
+                   (!trackOwner && fb->_directCompletedTicket.consumed &&
+                    (uint16_t)fb->_directCompletedTicket.ticket == myExecId &&
+                    fb->_directCompletedTicket.kind == HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE) ||
+                   directExecutionLostOwnership(fb, myExecId, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE)) {
             __SET_VAR(data__->, COMMANDABORTED, , true);
             __SET_VAR(data__->, BUSY, , false);
             __SET_VAR(data__->, POSITIONREACHED, , false);
             __SET_VAR(data__->, INENDVELOCITY, , false);
-        } else if (directExecutionIsCurrentOwner(fb, myExecId, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE)) {
+            __SET_VAR(data__->, _EXEC_ID, , (IEC_WORD)0);
+        } else {
             __SET_VAR(data__->, BUSY, , true);
             __SET_VAR(data__->, POSITIONREACHED, , fb->_directContinuousAbsolute.positionReachedLatched ? true : false);
             __SET_VAR(data__->, INENDVELOCITY, , fb->_directContinuousAbsolute.inEndVelocityLatched ? true : false);
@@ -2433,10 +2486,14 @@ void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE *data__)
     __SET_VAR(data__->, EXECUTE0, , execute);
 }
 
+void __mcl_cmd_MoveContinuousAbsolute_v2(HYD_MOVECONTINUOUSABSOLUTE *data__)
+{
+    executeContinuousAbsolute(data__, true);
+}
+
 /* ======================================================================
  * MoveVelocity (Direct模式) 命令实现
  * ====================================================================== */
-
 void __mcl_cmd_MoveVelocity(HYD_MOVEVELOCITY *data__)
 {
     IEC_BOOL execute = __GET_VAR(data__->EXECUTE);
@@ -2719,7 +2776,7 @@ void __mcl_cmd_PressureHandle(HYD_PRESSUREHANDLE *data__)
             __SET_VAR(data__->, EXECUTE0, , execute);
             return;
         }
-        if (!resolvePressureHandleFlowLimit(__GET_VAR(data__->FLOWLIMITPERCENT),
+        if (!resolvePressureHandleFlowLimit(fb, __GET_VAR(data__->FLOWLIMITPERCENT),
                                             &maxFlow,
                                             &errorId)) {
             __SET_VAR(data__->, ERROR, , true);
@@ -2995,7 +3052,7 @@ void __mcl_cmd_GetPumpRequest(HYD_GETPUMPREQUEST *data__)
     __SET_VAR(data__->, DONE, , true);
 }
 
-void __mcl_cmd_ReadStatus(HYD_READSTATUS* data__)
+static void readStatusOutputs(HYD_READSTATUS* data__)
 {
     IEC_BOOL enable = __GET_VAR(data__->ENABLE);
     IEC_SINT axisIndex = __GET_VAR(data__->AXISID);
@@ -3122,6 +3179,24 @@ void __mcl_cmd_ReadStatus(HYD_READSTATUS* data__)
 
 
 }
+
+void __mcl_cmd_ReadStatus_v2(HYD_READSTATUS *data__)
+{
+    uint32_t id = 0U;
+    HYD_DirectCommandKind kind = HYD_DIRECT_CMD_NONE;
+
+    readStatusOutputs(data__);
+    if (__GET_VAR(data__->ENABLE) && axisIndexIsAllocated(__GET_VAR(data__->AXISID))) {
+        HYD_MotionControlFB *fb = &HYD_MotionControlFB_inst[__GET_VAR(data__->AXISID)];
+        id = HYD_MotionControlFB_GetDirectCommandId(fb);
+        if (id != 0U) {
+            kind = fb->_directOwnerKind;
+        }
+    }
+    __SET_VAR(data__->, COMMANDID, , id);
+    __SET_VAR(data__->, COMMANDKIND, , (IEC_INT)kind);
+}
+
 
 void __mcl_cmd_ReadError(HYD_READERROR* data__)
 {
@@ -3385,4 +3460,97 @@ void __mcl_cmd_WriteBoolParameter(HYD_WRITEBOOLPARAMETER *data__)
     }
 
     __SET_VAR(data__->, EXECUTE0,, execute);
+}
+
+/* Previously generated PLC code calls these symbols with the V1 layouts.
+ * V2 inserts pins before private variables. Copy only the unchanged field
+ * groups, including IEC flags, and keep V1 polling semantics. */
+#undef __mcl_cmd_Stop
+#undef __mcl_cmd_MoveContinuousAbsolute
+#undef __mcl_cmd_ReadStatus
+
+typedef struct {
+    __DECLARE_VAR(BOOL,EN)
+    __DECLARE_VAR(BOOL,ENO)
+    __DECLARE_VAR(SINT,AXISID)
+    __DECLARE_VAR(BOOL,EXECUTE)
+    __DECLARE_VAR(REAL,DECELERATION)
+    __DECLARE_VAR(BOOL,DONE)
+    __DECLARE_VAR(BOOL,BUSY)
+    __DECLARE_VAR(BOOL,COMMANDABORTED)
+    __DECLARE_VAR(BOOL,ERROR)
+    __DECLARE_VAR(WORD,ERRORID)
+    __DECLARE_VAR(BOOL,EXECUTE0)
+    __DECLARE_VAR(BOOL,DONE0)
+    __DECLARE_VAR(BOOL,ACTIVE0)
+    __DECLARE_VAR(BOOL,_PENDING)
+} HYD_STOP_V1;
+
+typedef struct {
+    __DECLARE_VAR(BOOL,EN)
+    __DECLARE_VAR(BOOL,ENO)
+    __DECLARE_VAR(SINT,AXISID)
+    __DECLARE_VAR(BOOL,EXECUTE)
+    __DECLARE_VAR(REAL,POSITION)
+    __DECLARE_VAR(REAL,VELOCITY)
+    __DECLARE_VAR(REAL,ENDVELOCITY)
+    __DECLARE_VAR(SINT,ENDVELOCITYDIRECTION)
+    __DECLARE_VAR(REAL,ACCELERATION)
+    __DECLARE_VAR(REAL,DECELERATION)
+    __DECLARE_VAR(REAL,JERK)
+    __DECLARE_VAR(SINT,DIRECTION)
+    __DECLARE_VAR(BOOL,ADAPTENDVELTOAVOIDOVERSHOOT)
+    __DECLARE_VAR(REAL,PRESSURELIMIT)
+    __DECLARE_VAR(REAL,PUMPFLOWPERCENT)
+    __DECLARE_VAR(BOOL,INENDVELOCITY)
+    __DECLARE_VAR(BOOL,POSITIONREACHED)
+    __DECLARE_VAR(BOOL,BUSY)
+    __DECLARE_VAR(BOOL,COMMANDABORTED)
+    __DECLARE_VAR(BOOL,ERROR)
+    __DECLARE_VAR(WORD,ERRORID)
+    __DECLARE_VAR(BOOL,EXECUTE0)
+    __DECLARE_VAR(BOOL,INENDVELOCITY0)
+    __DECLARE_VAR(BOOL,POSITIONREACHED0)
+    __DECLARE_VAR(BOOL,_PENDING)
+    __DECLARE_VAR(WORD,_EXEC_ID)
+} HYD_MOVECONTINUOUSABSOLUTE_V1;
+
+void __mcl_cmd_Stop(HYD_STOP_V1 *legacy)
+{
+    HYD_STOP current = {0};
+    const size_t inputs = offsetof(HYD_STOP_V1, DONE);
+    const size_t outputs = offsetof(HYD_STOP_V1, EXECUTE0) - inputs;
+    const size_t locals = offsetof(HYD_STOP_V1, _PENDING) + sizeof(legacy->_PENDING)
+                          - offsetof(HYD_STOP_V1, EXECUTE0);
+    memcpy(&current, legacy, inputs);
+    memcpy(&current.DONE, &legacy->DONE, outputs);
+    memcpy(&current.EXECUTE0, &legacy->EXECUTE0, locals);
+    executeStop(&current, false);
+    memcpy(&legacy->DONE, &current.DONE, outputs);
+    memcpy(&legacy->EXECUTE0, &current.EXECUTE0, locals);
+}
+
+void __mcl_cmd_MoveContinuousAbsolute(HYD_MOVECONTINUOUSABSOLUTE_V1 *legacy)
+{
+    HYD_MOVECONTINUOUSABSOLUTE current = {0};
+    const size_t interface = offsetof(HYD_MOVECONTINUOUSABSOLUTE_V1, EXECUTE0);
+    const size_t locals = offsetof(HYD_MOVECONTINUOUSABSOLUTE_V1, _EXEC_ID)
+                          + sizeof(legacy->_EXEC_ID) - interface;
+    memcpy(&current, legacy, interface);
+    memcpy(&current.EXECUTE0, &legacy->EXECUTE0, locals);
+    executeContinuousAbsolute(&current, false);
+    memcpy(&legacy->INENDVELOCITY, &current.INENDVELOCITY,
+           interface - offsetof(HYD_MOVECONTINUOUSABSOLUTE_V1, INENDVELOCITY));
+    memcpy(&legacy->EXECUTE0, &current.EXECUTE0, locals);
+}
+
+void __mcl_cmd_ReadStatus(void *legacy)
+{
+    /* All V1 ReadStatus pins form an unchanged prefix, through VELOCITYREFERENCE. */
+    HYD_READSTATUS current;
+    const size_t prefix = offsetof(HYD_READSTATUS, VELOCITYREFERENCE)
+                          + sizeof(current.VELOCITYREFERENCE);
+    memcpy(&current, legacy, prefix);
+    readStatusOutputs(&current);
+    memcpy(legacy, &current, prefix);
 }

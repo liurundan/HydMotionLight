@@ -77,10 +77,10 @@ else
 fi
 
 # ==================================================================
-# 步骤2：复制库文件和头文件
+# 步骤2：复制库文件、头文件和 PLC 接口源码
 # ==================================================================
 
-print_header "步骤2: 安装库文件和头文件"
+print_header "步骤2: 安装库文件、头文件和 PLC 接口源码"
 
 # 复制静态库文件
 cp libHydroMotionLib.a "$INSTALL_DIR/"
@@ -96,6 +96,8 @@ mkdir -p "$INSTALL_DIR/include"
 # 复制核心头文件（排除仿真器相关）
 CORE_HEADERS=(
     "action_profile.h"
+    "actuation_mapper.h"
+    "debug_values.h"
     "motion_control.h"
     "common_types.h"
     "accessor.h"
@@ -104,6 +106,8 @@ CORE_HEADERS=(
     "motion_planner.h"
     "output_limiter.h"
     "pressure_controller.h"
+    "pressure_ripple_comp.h"
+    "notch_filter.h"
     "pump_converter.h"
     "segment_completion.h"
     "ramp_controller.h"
@@ -117,6 +121,7 @@ CORE_HEADERS=(
     "rbf_pid.h"
     "recipe_validator.h"
     "segment_limits.h"
+    "toggle_kinematics.h"
     "velocity_controller.h"
     "vp_transfer.h"
 )
@@ -137,6 +142,7 @@ done
 # 复制必要的接口头文件
 INTERFACE_HEADERS=(
     "hyd_config.h"
+    "motion_interface.h"
     "hydro_interfaces.h"
     "hydro_hardware.h"
     "hydro_config.h"
@@ -149,6 +155,12 @@ for header in "${INTERFACE_HEADERS[@]}"; do
         print_success "接口头文件已复制: $header"
     fi
 done
+
+# 复制与静态库匹配的 PLCopen 定义和轴封装源码
+mkdir -p "$INSTALL_DIR/iec"
+cp "$REPO_ROOT/pousHydMotion.xml" "$INSTALL_DIR/"
+cp "$REPO_ROOT/iec/FB_HydAxis.st" "$REPO_ROOT/iec/ST_HydAxisRef.st" "$INSTALL_DIR/iec/"
+print_success "PLC 接口源码已复制: pousHydMotion.xml, iec/"
 
 # ==================================================================
 # 步骤3：验证部署结果
@@ -182,7 +194,7 @@ print_header "验证：安装包头文件自包含"
 
 if command -v gcc >/dev/null 2>&1; then
     SMOKE_OBJ="$INSTALL_DIR/header_smoke.o"
-    if printf '#include "common_types.h"\nint main(void) { return 0; }\n' | \
+    if printf '#include "motion_interface.h"\nint main(void) { return 0; }\n' | \
         gcc -std=c99 -I "$INSTALL_DIR/include" -x c -c - -o "$SMOKE_OBJ"; then
         rm -f "$SMOKE_OBJ"
         print_success "安装包头文件编译检查通过"
@@ -200,7 +212,8 @@ fi
 
 print_header "步骤4: 生成集成说明"
 
-cat > "$INSTALL_DIR/README.txt" << 'EOF'
+ABI_VERSION=$(awk '$1 == "#define" && $2 == "HYD_ABI_VERSION" { print $3 }' "$INSTALL_DIR/include/hyd_config.h")
+cat > "$INSTALL_DIR/README.txt" << EOF
 ================================================================
 HydroMotionLib - 嵌入式生产版本
 ================================================================
@@ -210,25 +223,29 @@ HydroMotionLib - 嵌入式生产版本
 目录结构:
 - libHydroMotionLib.a    核心运动控制库（不含仿真器）
 - include/               头文件目录
+- pousHydMotion.xml      PLCopen 功能块定义
+- iec/ST_HydAxisRef.st    液压轴引用类型
+- iec/FB_HydAxis.st       液压轴功能块
 
 集成步骤:
 1. 将 libHydroMotionLib.a 复制到您的项目库目录
 2. 将 include/ 中的头文件复制到您的项目头文件目录
 3. 在编译器中添加头文件搜索路径
-4. 链接时添加: -lm -lHydroMotionLib
-5. 根据目标平台调整 include/hyd_config.h 中的配置项
+4. PLC 项目导入同一安装包中的 XML 和 ST，重新生成 PLC 代码并全量重编译
+5. 链接时添加 -lHydroMotionLib -lm
+6. 如需调整 include/hyd_config.h 中的配置项，同时重编译库和应用
 
 注意事项:
 - 本库不包含液压仿真器（HydraulicSimLib）
 - 本库使用静态内存分配，无需动态内存管理
 - 本库符合 C99 标准，支持多种嵌入式编译器
-- 请参考 include/motion_control.h 了解主要API接口
-- ABI 版本为 2：必须同步替换库和全部头文件、重新生成 PLC 代码并全量重编译
-- 禁止将使用旧头文件编译的对象文件仅重新链接到本静态库
+- 主要 C 接口见 include/motion_control.h 和 include/motion_interface.h
+- ABI 版本为 $ABI_VERSION，升级时同步替换静态库、头文件和 PLC 接口源码
+- ABI 3 XML 生成的封装仍调用兼容入口，沿用原有停车语义。按命令 ID 校验归属的 Stop 依赖同一版本的 XML 和静态库
 
 版本信息:
 - 构建时间: $(date)
-- 库大小: $(du -h libHydroMotionLib.a | cut -f1)
+- 库大小: $LIB_SIZE
 
 ================================================================
 EOF

@@ -245,11 +245,20 @@ static void test_stop_deceleration_input_is_honored(void) {
     ma.EXECUTE0.value = true;
     __mcl_cmd_MoveAbsolute(&ma);
 
-    for (step = 0; step < 100; step++) {
+    /* ACCELERATION=200 ms: run past the ramp so the Stop really starts at the
+     * 20 mm/s segment speed. Stop time scales with |v0|/v_seg (spec
+     * 2026-12-09 §4), so only a full-speed start must take the full 200 ms. */
+    for (step = 0; step < 300; step++) {
         __HydMotion_framework_Publish();
         IEC_VAL(ma.EXECUTE) = true;
         ma.EXECUTE0.value = true;
         __mcl_cmd_MoveAbsolute(&ma);
+    }
+
+    {
+        HYD_MotionControlFB* fb = __MK_GetPublic_MotionControlFB(axisId);
+        CHECK(fabs(fb->STATE.plannedVelocity - 20.0f) < 0.5f,
+              "Motion should reach the 20 mm/s segment speed before Stop");
     }
 
     memset(&stop, 0, sizeof(stop));

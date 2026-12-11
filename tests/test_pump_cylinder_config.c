@@ -1,6 +1,7 @@
 #include "common_types.h"
 #include "motion_control.h"
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -82,6 +83,8 @@ static void test_fb_pump_config_derivation(void) {
     fb.pumpConfig.displacementMlRev = 28.0f;
     fb.pumpConfig.volumetricEfficiency = 0.95f;
     fb.pumpConfig.maxSpeedRpm = 2000.0f;
+    fb.FLOW_TO_PUMP_SPEED_GAIN = 0.0f;
+    fb.PUMP_SPEED_LIMIT = -1.0f;
 
     /* Load a simple segment */
     HYD_MotionSegment seg;
@@ -375,8 +378,105 @@ static void test_parameter_access(void) {
     printf("  PASS: parameter access for pump/cylinder config\n");
 }
 
+static void assert_effective_pump(const HYD_MotionControlFB *fb, HYD_REAL gain, HYD_REAL speed)
+{
+    HYD_REAL value = 0.0f;
+    assert(HYD_MotionControlFB_ReadParameter(fb, HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN, &value));
+    assert(fabs(value - gain) < 0.001f);
+    assert(HYD_MotionControlFB_ReadParameter(fb, HYD_PARAM_PUMP_SPEED_LIMIT, &value));
+    assert(fabs(value - speed) < 0.001f);
+}
+
+static void test_pump_calibration_activation_and_reset(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_REAL value = 0.0f;
+    HYD_MotionControlFB_Init(&fb);
+
+    fb.FLOW_TO_PUMP_SPEED_GAIN = 22.0f;
+    fb.PUMP_SPEED_LIMIT = 0.0f;
+    HYD_MotionControlFB_SoftReset(&fb);
+    assert_effective_pump(&fb, 22.0f, 0.0f);
+    assert(fb._params.flowToPumpSpeedGain == 22.0f);
+    assert(fb._params.pumpSpeedLimit == 0.0f);
+
+    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN, NAN));
+    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_SPEED_LIMIT, -1.0f));
+    assert_effective_pump(&fb, 22.0f, 0.0f);
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN, 20.0f));
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_SPEED_LIMIT, 1700.0f));
+
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_DISPLACEMENT, 50.0f));
+    assert_effective_pump(&fb, 20.0f, 1700.0f);
+    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_VOLUMETRIC_EFF, 1.01f));
+    assert(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PUMP_VOLUMETRIC_EFF, &value));
+    assert(value == 0.0f);
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_VOLUMETRIC_EFF, 0.95f));
+    assert_effective_pump(&fb, 20.0f, 1700.0f);
+    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_MAX_SPEED, NAN));
+    assert_effective_pump(&fb, 20.0f, 1700.0f);
+
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_MAX_SPEED, 1700.0f));
+    assert_effective_pump(&fb, 1000.0f / 47.5f, 1700.0f);
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_VOLUMETRIC_EFF, 1.0f));
+    assert_effective_pump(&fb, 20.0f, 1700.0f);
+    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_VOLUMETRIC_EFF, 0.0f));
+    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_DISPLACEMENT, NAN));
+    assert_effective_pump(&fb, 20.0f, 1700.0f);
+    HYD_MotionControlFB_SoftReset(&fb);
+    assert_effective_pump(&fb, 20.0f, 1700.0f);
+
+    /* Individually valid values may overflow the derived flow together. */
+#if HYD_REAL_PRECISION_FLOAT
+    const HYD_REAL maxSpeed = FLT_MAX;
+#else
+    const HYD_REAL maxSpeed = DBL_MAX;
+#endif
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_MAX_SPEED, maxSpeed));
+    assert(!HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PUMP_DISPLACEMENT, 2000.0f));
+    assert_effective_pump(&fb, 20.0f, maxSpeed);
+    assert(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PUMP_DISPLACEMENT, &value));
+    assert(value == 50.0f);
+}
+
+static void test_pump_calibration_requires_quiescent_axis(void)
+{
+    const HYD_ParameterNumber parameters[] = {
+        HYD_PARAM_FLOW_TO_PUMP_SPEED_GAIN,
+        HYD_PARAM_PUMP_SPEED_LIMIT,
+        HYD_PARAM_PUMP_DISPLACEMENT,
+        HYD_PARAM_PUMP_VOLUMETRIC_EFF,
+        HYD_PARAM_PUMP_MAX_SPEED
+    };
+    HYD_MotionControlFB fb;
+
+    for (size_t i = 0; i < sizeof(parameters) / sizeof(parameters[0]); ++i) {
+        HYD_MotionControlFB_Init(&fb);
+        fb.FB_STATE = HYD_FB_STATE_RUNNING;
+        assert(!HYD_MotionControlFB_WriteParameter(&fb, parameters[i], 1.0f));
+        fb.FB_STATE = HYD_FB_STATE_READY;
+        fb.STATE.active = true;
+        assert(!HYD_MotionControlFB_WriteParameter(&fb, parameters[i], 1.0f));
+        fb.STATE.active = false;
+        fb._isStopping = true;
+        assert(!HYD_MotionControlFB_WriteParameter(&fb, parameters[i], 1.0f));
+        fb._isStopping = false;
+        fb._directPendingValid = true;
+        assert(!HYD_MotionControlFB_WriteParameter(&fb, parameters[i], 1.0f));
+        fb._directPendingValid = false;
+        fb._pendingCommand = HYD_CMD_START;
+        assert(!HYD_MotionControlFB_WriteParameter(&fb, parameters[i], 1.0f));
+        assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_MAX_FLOW, 37.0f));
+        assert_effective_pump(&fb, 20.0f, 1800.0f);
+        fb._pendingCommand = HYD_CMD_NONE;
+        assert(HYD_MotionControlFB_WriteParameter(&fb, parameters[i], 1.0f));
+    }
+}
+
 int main(void) {
     printf("test_pump_cylinder_config:\n");
+    test_pump_calibration_requires_quiescent_axis();
+    test_pump_calibration_activation_and_reset();
     test_pump_config_gain_derivation();
     test_pump_config_zero_returns_zero();
     test_cylinder_config_extend();

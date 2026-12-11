@@ -83,9 +83,27 @@ static void hold_movevelocity_scan(HYD_MOVEVELOCITY* fb) {
     __mcl_cmd_MoveVelocity(fb);
 }
 
+static void init_stop(HYD_STOP* fb, int axisId, HYD_REAL deceleration) {
+    memset(fb, 0, sizeof(*fb));
+    IEC_VAL(fb->EN) = true;
+    IEC_VAL(fb->AXISID) = axisId;
+    IEC_VAL(fb->DECELERATION) = deceleration;
+}
+
 static void hold_stop_scan(HYD_STOP* fb) {
     IEC_VAL(fb->EXECUTE) = true;
     __mcl_cmd_Stop(fb);
+}
+
+static bool axis_status_is(int axisId, HYD_ControllerStatus expected) {
+    HYD_READSTATUS status;
+
+    memset(&status, 0, sizeof(status));
+    IEC_VAL(status.EN) = true;
+    IEC_VAL(status.AXISID) = axisId;
+    IEC_VAL(status.ENABLE) = true;
+    __mcl_cmd_ReadStatus(&status);
+    return IEC_VAL(status.VALID) && IEC_VAL(status.STATE) == (IEC_UINT)expected;
 }
 
 static bool read_sim_feedback(int axisId,
@@ -1140,7 +1158,7 @@ static void test_zero_end_settle_velocity_parameter_gates_inendvelocity(void) {
     HYD_MOVECONTINUOUSABSOLUTE cmd;
     HYD_MotionControlFB* core;
     int axisId;
-    bool positionReached = false;
+    bool sawEndVelocityWhileBusy = false;
 
     __HydMotion_framework_Init();
     axisId = create_manual_axis();
@@ -1161,31 +1179,172 @@ static void test_zero_end_settle_velocity_parameter_gates_inendvelocity(void) {
     ASSERT_TRUE(set_axis_feedback(axisId, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f),
                 "Manual feedback should initialize the axis");
 
-    init_movecontinuousabsolute(&cmd, axisId, 1.0f, 10.0f, 0.0f,
+    init_movecontinuousabsolute(&cmd, axisId, 20.0f, 10.0f, 0.0f,
                                 HYD_DIRECTION_POSITIVE,
                                 HYD_DIRECTION_POSITIVE);
     rising_edge_scan(&cmd);
-    ASSERT_TRUE(!IEC_VAL(cmd.ERROR), "Zero-end command should be accepted");
-
-    /* Target reached; filtered feedback still shows 1.5 mm/s of noise. */
-    ASSERT_TRUE(set_axis_feedback(axisId, 1.0f, 1.5f, 0.0f, 0.0f, 0.0f),
-                "Manual feedback should report the target with residual noise");
-    for (int step = 0; step < 400 && !IEC_VAL(cmd.INENDVELOCITY); step++) {
+    ASSERT_TRUE(IEC_VAL(cmd.BUSY) && !IEC_VAL(cmd.ERROR),
+                "Zero-end command should be accepted");
+    for (int step = 0; step < 60; ++step) {
         __HydMotion_framework_Publish();
         hold_true_scan(&cmd);
-        positionReached = positionReached || IEC_VAL(cmd.POSITIONREACHED);
-        if (IEC_VAL(cmd.ERROR)) {
-            break;
+    }
+    ASSERT_TRUE(core->STATE.plannedVelocity > 3.0f,
+                "Position reference should exceed the settle tolerance before target feedback");
+
+    /* Enter the position tolerance while the distance envelope still allows
+     * a reference above 3 mm/s and feedback shows 1.5 mm/s of noise. */
+    ASSERT_TRUE(set_axis_feedback(axisId, 19.91f, 1.5f, 0.0f, 0.0f, 0.0f),
+                "Manual feedback should reach the position tolerance with residual motion");
+    for (int step = 0; step < 400 && IEC_VAL(cmd.BUSY); ++step) {
+        __HydMotion_framework_Publish();
+        hold_true_scan(&cmd);
+        if (IEC_VAL(cmd.POSITIONREACHED) && IEC_VAL(cmd.INENDVELOCITY) &&
+            IEC_VAL(cmd.BUSY) && fabsf(core->STATE.plannedVelocity) > 3.0f) {
+            sawEndVelocityWhileBusy = true;
         }
     }
 
-    ASSERT_TRUE(positionReached, "Zero-end command should latch POSITIONREACHED");
-    ASSERT_TRUE(IEC_VAL(cmd.INENDVELOCITY),
-                "1.5 mm/s settle noise must satisfy a 3 mm/s zero-end settle threshold");
-    ASSERT_TRUE(!IEC_VAL(cmd.ERROR),
-                "The settle threshold must not raise an error");
+    ASSERT_TRUE(sawEndVelocityWhileBusy,
+                "POSITIONREACHED and INENDVELOCITY may latch before the position reference settles");
+    ASSERT_TRUE(IEC_VAL(cmd.POSITIONREACHED) && IEC_VAL(cmd.INENDVELOCITY) &&
+                !IEC_VAL(cmd.BUSY) && !IEC_VAL(cmd.ERROR) && !IEC_VAL(cmd.COMMANDABORTED),
+                "1.5 mm/s feedback should permit the zero-end command to finish and release BUSY");
+    ASSERT_TRUE(axis_status_is(axisId, HYD_STATUS_FINISHED),
+                "Natural completion should report FINISHED");
     ASSERT_TRUE(!core->DIAGNOSTIC.velocityDeviation,
                 "The settle threshold must not arm velocity-deviation diagnostics");
+}
+
+static void test_stop_residual_velocity_uses_its_own_threshold(bool releaseResidual) {
+    HYD_MOVECONTINUOUSABSOLUTE cmd;
+    HYD_STOP stop;
+    HYD_MotionControlFB* core;
+    int axisId;
+
+    __HydMotion_framework_Init();
+    axisId = create_manual_axis();
+    ASSERT_TRUE(axisId >= 0, "CreateMotion should allocate a manual axis for residual Stop");
+    if (axisId < 0) {
+        return;
+    }
+    core = __MK_GetPublic_MotionControlFB(axisId);
+    ASSERT_TRUE(core != NULL, "Residual Stop should expose the public FB");
+    if (core == NULL) {
+        return;
+    }
+    ASSERT_TRUE(write_parameter(axisId, HYD_PARAM_ZERO_END_SETTLE_VELOCITY, 3.0f),
+                "Set the natural position settle tolerance to 3 mm/s");
+    ASSERT_TRUE(write_parameter(axisId, HYD_PARAM_TIMEOUT_LIMIT, 0.0f),
+                "Use the Stop watchdog without a separate approach deadline");
+    ASSERT_TRUE(set_axis_feedback(axisId, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f),
+                "Manual feedback should initialize the axis");
+
+    init_movecontinuousabsolute(&cmd, axisId, 20.0f, 10.0f, 5.0f,
+                                HYD_DIRECTION_POSITIVE, HYD_DIRECTION_POSITIVE);
+    rising_edge_scan(&cmd);
+    for (int step = 0; step < 40; ++step) {
+        __HydMotion_framework_Publish();
+        hold_true_scan(&cmd);
+    }
+    ASSERT_TRUE(IEC_VAL(cmd.BUSY) && !IEC_VAL(cmd.POSITIONREACHED) &&
+                !IEC_VAL(cmd.ERROR) && core->STATE.plannedVelocity > 0.0f,
+                "Nonzero-end positioning should be active before Stop takes over");
+    ASSERT_TRUE(set_axis_feedback(axisId, 0.0f, 1.5f, 0.0f, 0.0f, 0.0f),
+                "Manual feedback should report 1.5 mm/s residual motion");
+    init_stop(&stop, axisId, 100.0f);
+    hold_stop_scan(&stop);
+    ASSERT_TRUE(IEC_VAL(stop.BUSY) && !IEC_VAL(stop.DONE) && !IEC_VAL(stop.ERROR),
+                "Active Stop should enter BUSY on its first call");
+
+    for (int step = 0; step < 200; ++step) {
+        __HydMotion_framework_Publish();
+        hold_true_scan(&cmd);
+        hold_stop_scan(&stop);
+    }
+    ASSERT_TRUE(IEC_VAL(cmd.COMMANDABORTED) && !IEC_VAL(cmd.BUSY),
+                "The original positioning command should report Stop takeover");
+    ASSERT_TRUE(core->STATE.plannedVelocity == 0.0f,
+                "Stop should have reduced its velocity reference to zero");
+    ASSERT_TRUE(IEC_VAL(stop.BUSY) && !IEC_VAL(stop.DONE) && !IEC_VAL(stop.ERROR),
+                "1.5 mm/s residual motion should keep Stop pending after the ramp");
+
+    if (releaseResidual) {
+        ASSERT_TRUE(set_axis_feedback(axisId, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f),
+                    "Manual feedback should release residual motion to zero");
+        __HydMotion_framework_Publish();
+        hold_true_scan(&cmd);
+        hold_stop_scan(&stop);
+        ASSERT_TRUE(IEC_VAL(stop.DONE) && !IEC_VAL(stop.BUSY) && !IEC_VAL(stop.ERROR),
+                    "Settled Stop should complete when measured velocity reaches zero");
+        ASSERT_TRUE(axis_status_is(axisId, HYD_STATUS_FINISHED),
+                    "Stop should report FINISHED without reaching the original target");
+    } else {
+        int stopScans;
+
+        /* At 1 ms per Publish, the default Stop watchdog allows 30 seconds. */
+        for (stopScans = 200; stopScans < 30200 && IEC_VAL(stop.BUSY); ++stopScans) {
+            __HydMotion_framework_Publish();
+            hold_true_scan(&cmd);
+            hold_stop_scan(&stop);
+        }
+        ASSERT_TRUE(stopScans >= 30000,
+                    "Stop should honor the watchdog's residual-motion settling window");
+        ASSERT_TRUE(IEC_VAL(stop.ERROR) && !IEC_VAL(stop.DONE) && !IEC_VAL(stop.BUSY) &&
+                    IEC_VAL(stop.ERRORID) == (IEC_WORD)HYD_DIAG_CODE_TIMEOUT,
+                    "Persistent residual motion should time out");
+        ASSERT_TRUE(axis_status_is(axisId, HYD_STATUS_FAULT),
+                    "Stop timeout should report a controller FAULT");
+    }
+}
+
+static void test_stop_immediate_done_during_zero_end_move(bool faultFeedback) {
+    HYD_MOVECONTINUOUSABSOLUTE cmd;
+    HYD_STOP stop;
+    int axisId;
+
+    __HydMotion_framework_Init();
+    axisId = create_manual_axis();
+    ASSERT_TRUE(axisId >= 0, "CreateMotion should allocate a manual axis for immediate Stop");
+    if (axisId < 0) {
+        return;
+    }
+    ASSERT_TRUE(set_axis_feedback(axisId, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f),
+                "Manual feedback should initialize the axis");
+    init_movecontinuousabsolute(&cmd, axisId, 1.0f, 10.0f, 0.0f,
+                                HYD_DIRECTION_POSITIVE, HYD_DIRECTION_POSITIVE);
+    rising_edge_scan(&cmd);
+    __HydMotion_framework_Publish();
+
+    /* Poll the old Move before the STOP rising edge so only Stop's internal
+     * scan can see this change to the feedback in the current PLC scan. */
+    ASSERT_TRUE(set_axis_feedback(axisId, 1.0f, faultFeedback ? NAN : 0.0f, 0.0f, 0.0f, 0.0f),
+                "Manual feedback should stage target arrival or a sensor fault");
+    hold_true_scan(&cmd);
+    ASSERT_TRUE(IEC_VAL(cmd.BUSY) && !IEC_VAL(cmd.POSITIONREACHED) &&
+                !IEC_VAL(cmd.INENDVELOCITY) && !IEC_VAL(cmd.ERROR) &&
+                !IEC_VAL(cmd.COMMANDABORTED),
+                "The original Move should still be pending before the Stop rising edge");
+    init_stop(&stop, axisId, 100.0f);
+    hold_stop_scan(&stop);
+    ASSERT_TRUE(IEC_VAL(stop.DONE) && !IEC_VAL(stop.BUSY) && !IEC_VAL(stop.ERROR),
+                "First-scan Stop should return immediately after natural completion or fault");
+
+    hold_true_scan(&cmd);
+    if (faultFeedback) {
+        ASSERT_TRUE(axis_status_is(axisId, HYD_STATUS_FAULT),
+                    "Invalid velocity in the Stop scan should report a controller FAULT");
+        ASSERT_TRUE(!IEC_VAL(cmd.BUSY) && !IEC_VAL(cmd.POSITIONREACHED) &&
+                    !IEC_VAL(cmd.INENDVELOCITY) &&
+                    (IEC_VAL(cmd.ERROR) || IEC_VAL(cmd.COMMANDABORTED)),
+                    "Fault should prevent a natural completion receipt for the original Move");
+    } else {
+        ASSERT_TRUE(axis_status_is(axisId, HYD_STATUS_FINISHED),
+                    "Natural completion in the Stop scan should report FINISHED");
+        ASSERT_TRUE(IEC_VAL(cmd.POSITIONREACHED) && IEC_VAL(cmd.INENDVELOCITY) &&
+                    !IEC_VAL(cmd.BUSY) && !IEC_VAL(cmd.ERROR) && !IEC_VAL(cmd.COMMANDABORTED),
+                    "The next poll should report natural completion for the original Move");
+    }
 }
 
 typedef struct {
@@ -1715,7 +1874,7 @@ static void test_pump_flow_percent_input_is_validated(void) {
                 "Accepted PUMPFLOWPERCENT should anchor a flow ramp");
 }
 
-static void test_stop_takes_over_and_sets_commandaborted(void) {
+static void test_stop_takes_over_and_sets_commandaborted(bool stopDuringSustain) {
     HYD_MOVECONTINUOUSABSOLUTE cmd;
     HYD_STOP stop;
     int axisId;
@@ -1738,6 +1897,13 @@ static void test_stop_takes_over_and_sets_commandaborted(void) {
         hold_true_scan(&cmd);
     }
 
+    HYD_MotionControlFB* core = __MK_GetPublic_MotionControlFB(axisId);
+    if (stopDuringSustain) {
+        assert_run_result(run_until_inendvelocity(&cmd), "Sustain must be active before Stop");
+    }
+    ASSERT_TRUE(core->_activeSegment.mode == (stopDuringSustain ? HYD_MODE_SPEED_RAMP : HYD_MODE_POSITION),
+                "Stop must take over the selected MoveContinuousAbsolute phase");
+    ASSERT_TRUE(core->PUMP_SPEED > 0.0f, "The phase must be supplying flow before Stop");
     memset(&stop, 0, sizeof(stop));
     IEC_VAL(stop.EN) = true;
     IEC_VAL(stop.AXISID) = axisId;
@@ -1745,6 +1911,9 @@ static void test_stop_takes_over_and_sets_commandaborted(void) {
     IEC_VAL(stop.EXECUTE) = true;
     __mcl_cmd_Stop(&stop);
 
+    HYD_REAL firstVelocity = core->STATE.plannedVelocity;
+    ASSERT_TRUE(firstVelocity > 0.0f && core->PUMP_SPEED > 0.0f,
+                "Position and sustain Stop must begin with a motion deceleration ramp");
     for (int step = 0; step < MAX_SIM_STEPS; step++) {
         __HydMotion_framework_Publish();
         hold_true_scan(&cmd);
@@ -1780,6 +1949,22 @@ static void test_stop_takes_over_and_sets_commandaborted(void) {
                 "MoveContinuousAbsolute should report COMMANDABORTED after Stop takeover");
     ASSERT_TRUE(IEC_VAL(cmd.BUSY) == false,
                 "MoveContinuousAbsolute BUSY should clear after Stop takeover");
+    /* Stop ramp time scales with |v0|/v_seg (spec 2026-12-09 §4): the position
+     * case starts at 10 of 25 mm/s, so its 100 ms ramp shrinks to 40 ms.
+     * Check mid-ramp for both phases. */
+    for (int step = 0; step < 20; ++step) {
+        __HydMotion_framework_Publish();
+        hold_stop_scan(&stop);
+    }
+    ASSERT_TRUE(core->STATE.plannedVelocity > 0.0f && core->STATE.plannedVelocity < firstVelocity &&
+                core->STATE.plannedFlow > 0.0f && IEC_VAL(stop.BUSY),
+                "Motion Stop should still be decelerating at 20 ms");
+    for (int step = 0; step < 100 && !IEC_VAL(stop.DONE); ++step) {
+        __HydMotion_framework_Publish();
+        hold_stop_scan(&stop);
+    }
+    ASSERT_TRUE(IEC_VAL(stop.DONE) && !IEC_VAL(stop.ERROR) && core->PUMP_SPEED == 0.0f,
+                "Motion Stop should finish at zero after the ramp");
 }
 
 int main(void) {
@@ -1799,6 +1984,10 @@ int main(void) {
     test_adapt_does_not_raise_crossing_velocity_when_distance_is_too_short_to_decelerate();
     test_zero_end_velocity_completes_after_position_stop();
     test_zero_end_settle_velocity_parameter_gates_inendvelocity();
+    test_stop_residual_velocity_uses_its_own_threshold(true);
+    test_stop_residual_velocity_uses_its_own_threshold(false);
+    test_stop_immediate_done_during_zero_end_move(false);
+    test_stop_immediate_done_during_zero_end_move(true);
     test_zero_end_stop_compensates_hydraulic_response_delay();
     test_short_zero_end_stop_compensates_hydraulic_response_delay();
     test_reverse_sustain_delays_inendvelocity();
@@ -1807,7 +1996,8 @@ int main(void) {
     test_pressure_limit_stays_running_without_error();
     test_chained_same_direction_segments_keep_end_velocity_on_takeover_scan();
     test_low_acceleration_start_does_not_false_trip_position_deviation();
-    test_stop_takes_over_and_sets_commandaborted();
+    test_stop_takes_over_and_sets_commandaborted(false);
+    test_stop_takes_over_and_sets_commandaborted(true);
     test_pump_flow_percent_input_is_validated();
 
     printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
