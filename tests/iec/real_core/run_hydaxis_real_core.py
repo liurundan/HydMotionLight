@@ -184,7 +184,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="hydaxis-real-core-") as directory:
             executable = build(Path(directory), args, iec2c, cc, lib)
             failed = False
-            for case in ("natural", "stop", "race-low", "race-busy"):
+            for case in ("natural", "stop", "race-low", "race-busy", "idle-stop"):
                 result = subprocess.run([str(executable), case], capture_output=True, text=True, timeout=10)
                 if args.traces:
                     args.traces.mkdir(parents=True, exist_ok=True)

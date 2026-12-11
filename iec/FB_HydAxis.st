@@ -103,6 +103,7 @@ FUNCTION_BLOCK FB_HydAxis
     bSegmentStopped : BOOL := FALSE;
   END_VAR
   VAR CONSTANT
+    cAxisIdle : UINT := 0;       // HYD_STATUS_IDLE
     cAxisFinished : UINT := 6;   // HYD_STATUS_FINISHED
     cAxisFault : UINT := 7;      // HYD_STATUS_FAULT
     cContinuousAbsolute : INT := 2;
@@ -139,6 +140,7 @@ FUNCTION_BLOCK FB_HydAxis
     bPositionOwned : BOOL;
     bZeroEndOwned : BOOL;
     bStoppedLatched : BOOL;
+    bIdleStopAck : BOOL := FALSE;
     bAxisOK : BOOL;
     bNaturalComplete : BOOL;
     bMoveCompleteReceipt : BOOL;
@@ -535,6 +537,8 @@ FUNCTION_BLOCK FB_HydAxis
               bCmdExecute := FALSE;
               iStep := 10;
           ELSIF fbStop.Done AND fbHYD_ReadStatus.Valid THEN
+              bIdleStopAck := (uiActiveMode = 0) AND (iAxisState = cAxisIdle)
+                  AND (fbStop.CommandID = 0) AND (fbHYD_ReadStatus.COMMANDID = 0);
               IF bStopForPosition AND bZeroEndOwned AND (fbStop.CommandID = 0) AND bPositionTicketCurrent
                   AND NOT bStoppedLatched AND (iAxisState = cAxisFinished)
                   AND (uiPrevSentMode = 1) AND NOT bStopRefreshTried THEN
@@ -805,8 +809,10 @@ FUNCTION_BLOCK FB_HydAxis
   IF bNaturalComplete THEN
       bStoppedLatched := TRUE;
   END_IF;
-  bSegmentStopped := bStoppedLatched AND bAxisOK AND bSegmentTicketCurrent AND (iAxisState = cAxisFinished)
-      AND NOT bRestartPending AND ((iStep = 10) OR (iStep = 100));
+  bIdleStopAck := bIdleStopAck AND (iStep = 10) AND bAxisOK
+      AND (iAxisState = cAxisIdle) AND (fbHYD_ReadStatus.COMMANDID = 0);
+  bSegmentStopped := bIdleStopAck OR (bStoppedLatched AND bAxisOK AND bSegmentTicketCurrent
+      AND (iAxisState = cAxisFinished) AND NOT bRestartPending AND ((iStep = 10) OR (iStep = 100)));
 
   IF iStep = 10 THEN
       bBusy := FALSE;

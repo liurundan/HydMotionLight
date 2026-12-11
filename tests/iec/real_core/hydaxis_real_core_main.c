@@ -245,6 +245,35 @@ static bool run_takeover(bool low_gap)
     return true;
 }
 
+static bool run_idle_stop(void)
+{
+    if (!scan()) return false;
+    REQUIRE(REF.ISTEP == AXIS_READY && V(STATUS.VALID) && V(STATUS.STATE) == 0 &&
+            !V(AX.BSEGMENTSTOPPED), "expected idle axis before the first Stop");
+
+    V(program.STOPCOMMAND) = true;
+    if (!scan()) return false;
+    REQUIRE(REF.ISTEP == 200 && V(STOP.EXECUTE) && V(STOP.DONE) && !V(STOP.BUSY) &&
+            V(STOP.COMMANDID) == 0 && V(STATUS.COMMANDID) == 0 &&
+            !V(AX.BSEGMENTSTOPPED), "expected immediate Done before publication");
+
+    if (!scan()) return false;
+    REQUIRE(REF.ISTEP == AXIS_READY && !V(STOP.EXECUTE) && !V(STOP.DONE) &&
+            V(STATUS.VALID) && V(STATUS.STATE) == 0 && V(STATUS.COMMANDID) == 0 &&
+            V(AX.BSEGMENTSTOPPED), "missing idle Stop acknowledgement");
+    if (!scan()) return false;
+    REQUIRE(V(AX.BSEGMENTSTOPPED) && move_edges == 0, "lost the idle acknowledgement");
+
+    start_segment(8000u, 200u);
+    if (!scan()) return false;
+    REQUIRE(REF.ISTEP == AXIS_POSITION && V(MOVE.EXECUTE) && V(MOVE.BUSY) && move_edges == 1 && !V(AX.BSEGMENTSTOPPED),
+            "first Move did not consume the idle acknowledgement");
+    if (!scan()) return false;
+    REQUIRE(move_edges == 1 && !V(AX.BSEGMENTSTOPPED), "unexpected second Move edge");
+    fprintf(stderr, "%s passed: position Execute rises=%d\n", scenario, move_edges);
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 || __HydMotion_framework_Init() != 0) return EXIT_FAILURE;
@@ -263,6 +292,8 @@ int main(int argc, char **argv)
         passed = run_restart(strcmp(scenario, "stop") == 0);
     } else if (strcmp(scenario, "race-low") == 0 || strcmp(scenario, "race-busy") == 0) {
         passed = run_takeover(strcmp(scenario, "race-low") == 0);
+    } else if (strcmp(scenario, "idle-stop") == 0) {
+        passed = run_idle_stop();
     }
     __HydMotion_framework_Cleanup();
     return passed ? EXIT_SUCCESS : EXIT_FAILURE;

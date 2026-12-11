@@ -373,6 +373,12 @@ CASE phase OF
             END_IF;
         END_IF;
 
+        IF (testScenario = 11) OR (testScenario = 26) THEN
+            statusState := 0;
+            expectedStopped := TRUE;
+            IF testScenario = 26 THEN nextPhase := 111; ELSE nextPhase := 113; END_IF;
+        END_IF;
+
     36: (* A new external edge is now eligible. Count at the actual adapter. *)
         mode := 1;
         startPulse := TRUE;
@@ -547,9 +553,10 @@ CASE phase OF
         expectedStep := -1;
         nextPhase := 999;
 
-    55: (* Idle Stop returns without creating a completed-position result. *)
+    55: (* Idle Stop publishes its acknowledgement on returning to Ready. *)
         statusState := 0;
         expectedStep := 10;
+        expectedStopped := TRUE;
         nextPhase := 35;
 
     60: (* A distinct physical branch: persistent residual speed trips watchdog. *)
@@ -731,6 +738,40 @@ CASE phase OF
         expectedStep := 900;
         checkEmergencyAlarm := TRUE;
         nextPhase := 82;
+
+    111:
+        statusValid := FALSE;
+        statusState := 0;
+        expectedStep := 10;
+        nextPhase := 112;
+
+    112:
+        statusState := 0;
+        axisCommandID := UDINT#0;
+        axisCommandKind := 0;
+        expectedStep := 10;
+        IF testScenario = 26 THEN nextPhase := 113; ELSE nextPhase := 36; END_IF;
+
+    113:
+        stopPulse := TRUE;
+        stopDone := TRUE;
+        statusState := 0;
+        expectedStep := 200;
+        checkStopPins := TRUE;
+        expectedStopDone := TRUE;
+        nextPhase := 114;
+
+    114:
+        statusState := 0;
+        expectedStep := 10;
+        IF testScenario = 11 THEN
+            axisCommandID := UDINT#9001;
+            axisCommandKind := 2;
+            nextPhase := 112;
+        ELSE
+            expectedStopped := TRUE;
+            nextPhase := 36;
+        END_IF;
 
 ELSE
     testFailure := 2;
