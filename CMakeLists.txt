@@ -379,6 +379,8 @@ add_test(NAME test_pump_direction_conflict
 add_test(NAME test_vp_bumpless_reverse
          COMMAND test_vp_bumpless_reverse
          WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+add_test(NAME test_clamp_flow_step_metrics
+         COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_clamp_flow_step_metrics.py)
 add_test(NAME test_interface_layout_consistency
          COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}
                  python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_interface_layout_consistency.py)
