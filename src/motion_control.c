@@ -3609,7 +3609,8 @@ static void HYD_LimitClampFlowStep(HYD_MotionControlFB* fb, HYD_REAL gain,
         }
         HYD_REAL delta = step->capReduced ? 0.0f : rate * HYD_DEFAULT_RBF_PID_SAMPLING_PERIOD / gain;
         HYD_REAL limit = HYD_MotionUtils_MinReal(step->admitted, step->lastApplied + delta);
-        step->reconnect = relief || pump->commandFlow > limit;
+        /* A target drop can brake below lastApplied. Start catch-up from that lower output. */
+        step->reconnect = relief || (step->capReduced && step->reconnect) || pump->commandFlow > limit;
         if (pump->commandFlow > limit) {
             pump->commandFlow = limit;
             pump->pumpSpeed = limit * gain;

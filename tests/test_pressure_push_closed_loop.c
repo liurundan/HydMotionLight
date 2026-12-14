@@ -184,6 +184,7 @@ static HYD_REAL tick(HYD_MotionControlFB *fb) {
 static void test_live_cap_during_push(void) {
     HYD_MotionControlFB fb;
     start_push(&fb, HYD_DIRECTION_HOLD);
+    assert(HYD_MotionControlFB_WriteParameter(&fb, HYD_PARAM_PRESSURE_BRAKE_TIME, 3.0f));
     assert(fabs(tick(&fb) - 510.0f) < 0.01f);
     assert(fb._pressureController.pushActive);
     HYD_LiveUpdateRequest wrong = {0};
@@ -213,7 +214,15 @@ static void test_live_cap_during_push(void) {
     HYD_REAL exitRpm = tick(&fb);
     assert(exitRpm <= rpm + 0.01f);
     assert(!fb._pressureController.flowStep.active);
-    assert(tick(&fb) <= exitRpm + 56.68f);
+    HYD_REAL next = tick(&fb);
+    printf("105 target drop + rejoin %.3f -> %.3f -> %.3f rpm\n", rpm, exitRpm, next);
+    assert(next > exitRpm && next <= exitRpm + 56.68f);
+    assert(fb._pressureController.flowStep.reconnect);
+    for (int k = 0; k < 15 && fb._pressureController.flowStep.reconnect; ++k) {
+        HYD_REAL last = fb.PUMP_SPEED;
+        assert(tick(&fb) <= last + 56.68f);
+    }
+    assert(!fb._pressureController.flowStep.reconnect);
     HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
 }
 
