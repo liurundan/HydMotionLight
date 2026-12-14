@@ -1,6 +1,7 @@
 #include "motion_control.h"
 #include "toggle_mechanism_pool.h"
 #include "diagnostics.h"
+#include "debug_values.h"
 #include "motion_planner.h"
 #include "motion_time.h"
 #include "pressure_controller.h"
@@ -19,6 +20,8 @@
 #include "hyd_config.h"
 #include <math.h>
 #include <string.h>
+
+#define HYD_CLAMP_105_STROKE_MM 450.0f
 
 static HYD_PumpFeedback g_sharedPumpFeedback;
 
@@ -456,6 +459,14 @@ static void HYD_UpdateMotionRate(HYD_MotionControlFB* fb, HYD_TIME deltaTime) {
         HYD_REAL raw = (position - fb->_motionPrevPosition) / deltaTime;
         fb->_motionRate += (deltaTime / (HYD_THRESH_PRESSURE_MOTION_RATE_TAU_S + deltaTime)) *
                            (raw - fb->_motionRate);
+    }
+    /* The 105 ruler counts down to zero. Require fresh displacement as
+     * well as the filtered trend so stale velocity cannot authorize flow. */
+    if (fb->_pressureController.flowStep.active) {
+        fb->_pressureController.flowStep.reverseMotion =
+            !(deltaTime > 0.0f && position > 0.0f && position < fb->_motionPrevPosition &&
+              fb->_motionPrevPosition <= HYD_CLAMP_105_STROKE_MM &&
+              isfinite(fb->_motionRate) && fb->_motionRate < 0.0f);
     }
     fb->_motionPrevPosition = position;
 }
@@ -2659,7 +2670,7 @@ static HYD_BOOL HYD_IsClamp105Geometry(const HYD_MotionControlFB* fb) {
     g = HYD_ToggleMechanismPool_GetRaw(fb->mechanismSlot);
     return g != NULL && g->lr == 260 && g->lf == 323 && g->lpf == 190 &&
            g->lpk == 100 && g->ld == 125 && g->hf == 200 && g->hm == 170 &&
-           g->dc == 580 && g->sm == 450 && g->xHandoff == 0 &&
+           g->dc == 580 && g->sm == HYD_CLAMP_105_STROKE_MM && g->xHandoff == 0 &&
            g->sigmaK == -1 && g->signB == -1 && g->tauS == -1 && g->sigmaC == -1;
 }
 
@@ -3589,6 +3600,30 @@ static void HYD_UpdateStopCompletion(HYD_MotionControlFB* fb,
     }
 }
 
+/* Diagnostics have seen the candidate. Remove only the extra positive
+ * tracking before the single protection pass, without re-running the PI. */
+static void HYD_VetoClampTracking(HYD_MotionControlFB* fb, HYD_REAL gain,
+                                  HYD_PressureControllerOutput* output,
+                                  HYD_PumpConverterOutput* pump) {
+    HYD_PressureControllerState* state = &fb->_pressureController;
+    if (!(output->positiveTrackCandidate > 0.0f) ||
+        fb->DIAGNOSTIC.protectionAction < HYD_PROTECTION_ACTION_DERATE) return;
+
+    if (output->integralTerm > state->flowStep.lastIntegral) {
+        output->integralTerm = state->integralOutput = state->flowStep.lastIntegral;
+    }
+    output->positiveTrackCandidate = output->trackingTerm = 0.0f;
+    output->feedbackFlow = output->proportionalTerm + output->integralTerm + output->derivativeTerm;
+    output->unsaturatedOutputFlow = output->feedforwardFlow + output->feedbackFlow + output->rippleCompFlow;
+    output->outputFlow = state->previousOutput = output->untrackedFlow;
+    output->saturated = fb->_pressureRippleComp.lastClipped = true;
+    HYD_Debug_SetValue(3U, output->feedbackFlow);
+    if (pump->commandFlow > output->untrackedFlow) {
+        pump->commandFlow = output->untrackedFlow;
+        pump->pumpSpeed = pump->commandFlow * gain;
+    }
+}
+
 /* Never feed the derated command back into the pre-protection ramp.
  * Keep the final rise guard through the last ramp scan and any catch-up. */
 static void HYD_LimitClampFlowStep(HYD_MotionControlFB* fb, HYD_REAL gain,
@@ -3744,15 +3779,16 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
         }
     }
 
+    HYD_MotionControlFB_GetEffectivePumpConfig(fb, &limiterInput.flowToPumpSpeedGain,
+                                               &limiterInput.pumpSpeedLimit);
     if (fb->_pressureController.flowStep.valid) {
+        HYD_VetoClampTracking(fb, limiterInput.flowToPumpSpeedGain, &pressureOutput, &pumpOutput);
         fb->_pressureController.flowStep.preRequest = pumpOutput.commandFlow;
     }
     limiterInput.requestedFlow = pumpOutput.commandFlow;
     limiterInput.requestedPumpSpeed = pumpOutput.pumpSpeed;
     limiterInput.minimumFlow = (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP)
         ? pressureOutput.effectiveOutputMin : 0.0;
-    HYD_MotionControlFB_GetEffectivePumpConfig(fb, &limiterInput.flowToPumpSpeedGain,
-                                               &limiterInput.pumpSpeedLimit);
     limiterInput.protectionAction = fb->DIAGNOSTIC.protectionAction;
     limiterInput.derateRatio = HYD_Segment_GetDerateRatio(segment);
 
@@ -3898,6 +3934,23 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
         fb->DIAGNOSTIC.severity = HYD_DIAG_SEVERITY_WARNING;
     }
 
+    if (fb->_pressureController.flowStep.active) {
+        HYD_PressureControllerState* state = &fb->_pressureController;
+        HYD_PressureFlowStepState* step = &state->flowStep;
+        if (limiterOutput.derated || step->preRequest != pumpOutput.commandFlow ||
+            fb->DIAGNOSTIC.protectionAction == HYD_PROTECTION_ACTION_STOP) {
+            step->trackLeft = 0U;
+            step->gap = 0.0f;
+        }
+        /* Only undo integration which deepens downstream saturation. */
+        if (!fb->_isStopping && fb->DIAGNOSTIC.protectionAction != HYD_PROTECTION_ACTION_STOP &&
+            pressureOutput.appliedStrategy == HYD_PRESSURE_CONTROLLER_PI && !state->pushActive &&
+            !pressureOutput.trackingApplied && !pressureOutput.reliefActive &&
+            (pressureOutput.integralTerm - step->lastIntegral) *
+                (pressureOutput.outputFlow - pumpOutput.commandFlow) > 0.0f) {
+            pressureOutput.integralTerm = state->integralOutput = step->lastIntegral;
+        }
+    }
     fb->_lastCommandedFlow = pumpOutput.commandFlow;
 
     if (fb->DIAGNOSTIC.protectionAction == HYD_PROTECTION_ACTION_STOP &&

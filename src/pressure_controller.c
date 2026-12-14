@@ -725,6 +725,40 @@ static HYD_REAL HYD_PushBrakeDistance(HYD_REAL rate)
            HYD_THRESH_PRESSURE_PUSH_MARGIN_BAR;
 }
 
+static void HYD_CancelFlowStepTracking(HYD_PressureFlowStepState* step)
+{
+    step->trackLeft = 0U;
+    step->gap = 0.0f;
+}
+
+/* Capture the executable difference once. A positive term may only retain
+ * flow while the clamp is still closing and pressure is falling behind. */
+static HYD_REAL HYD_FlowStepTracking(HYD_PressureControllerState* state, HYD_REAL measured,
+                                     HYD_REAL baseFlow, HYD_REAL cap, HYD_REAL gain)
+{
+    HYD_PressureFlowStepState* step = &state->flowStep;
+    HYD_REAL headroom, term;
+
+    if (step->capReduced || step->reconnect || step->wasLimited || state->reliefActive ||
+        step->preRequest != step->lastApplied || !(gain > 0.0f)) {
+        HYD_CancelFlowStepTracking(step);
+        return 0.0f;
+    }
+    headroom = HYD_ClampReal(step->preRequest, 0.0f, cap) - HYD_ClampReal(baseFlow, 0.0f, cap);
+    if (step->trackLeft == HYD_CLAMP_TRACK_SCANS) step->gap = headroom;
+    term = step->gap * step->trackLeft / HYD_CLAMP_TRACK_SCANS;
+    if (--step->trackLeft == 0U) step->gap = 0.0f;
+
+    if (!(baseFlow > 0.0f)) return 0.0f;
+    if (term <= 0.0f) return term < -baseFlow ? -baseFlow : term;
+    /* Positive tracking requires pushRate <= 0, so D(max(rate, 0)) = D(0).
+     * UpdateReliefState has already stored this scan's profiled reference. */
+    if (step->reverseMotion || !(state->pushRate <= 0.0f) || !(headroom > 0.0f) ||
+        !(measured < state->previousTargetPressure) ||
+        !(step->target - measured > HYD_PushBrakeDistance(0.0f))) return 0.0f;
+    return term < headroom ? term : headroom;
+}
+
 static void HYD_StopPush(HYD_PressureControllerState* state)
 {
     state->pushActive = HYD_FALSE;
@@ -818,6 +852,7 @@ void HYD_PressureController_ClearState(HYD_PressureControllerState* state)
     if (state == NULL) return;
     memset(state, 0, sizeof(*state));
     state->activeStrategy = HYD_PRESSURE_CONTROLLER_NONE;
+    state->flowStep.reverseMotion = true;
 }
 
 void HYD_PressureController_InitState(HYD_PressureControllerState* state,
@@ -873,6 +908,7 @@ HYD_REAL HYD_PressureController_PrepareFlowStep(
     }
     if (!step->valid || target != step->target) {
         memset(step, 0, sizeof(*step));
+        step->reverseMotion = true;
         step->valid = eligible;
         step->target = target;
         step->admitted = hardCap;
@@ -892,8 +928,7 @@ HYD_REAL HYD_PressureController_PrepareFlowStep(
         }
         if (step->capReduced) {
             if (step->admitted > hardCap) step->admitted = hardCap;
-            step->trackLeft = 0U;
-            step->gap = 0.0f;
+            HYD_CancelFlowStepTracking(step);
         } else if (step->rising) {
             if (!state->reliefActive) {
                 step->admitted += (HYD_REAL)HYD_CLAMP_RISE_RPM_S * HYD_PUSH_DT / gain;
@@ -967,6 +1002,10 @@ void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
          * step (spec 2026-12-05 §4.1, rev 2). */
         HYD_StopPush(state);
         output->action = HYD_PRESSURE_PUSH_HANDOVER;
+        if (state->flowStep.active) {
+            state->flowStep.trackLeft = HYD_CLAMP_TRACK_SCANS;
+            state->flowStep.gap = 0.0f;
+        }
         output->seedPressure = (pressure + rate * HYD_PUSH_TD < target)
             ? pressure + rate * HYD_PUSH_TD : target;
         for (index = 0U; index < (unsigned int)HYD_PRESSURE_REF_DELAY_SAMPLES; ++index) {
@@ -1154,6 +1193,7 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
     notchedPressure = HYD_NotchFilter_Step(&state->notch, input->measuredPressure);
 
     if (HYD_ExecuteZeroTargetDump(segment, state, input, output)) {
+        HYD_CancelFlowStepTracking(&state->flowStep);
         state->motionShare = 0.0f;
         return;
     }
@@ -1376,6 +1416,21 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
         }
     }
 
+    if (state->flowStep.active) {
+        if (!trackingRequested && config.integralLimit > 0.0f) {
+            integralTerm = HYD_ClampReal(integralTerm, -config.integralLimit, config.integralLimit);
+        }
+        state->flowStep.lastIntegral = integralTerm;
+        if (trackingRequested || !modelActive) {
+            HYD_CancelFlowStepTracking(&state->flowStep);
+        } else if (state->flowStep.trackLeft) {
+            HYD_REAL base = feedforwardFlow + proportionalTerm + integralTerm + derivativeTerm + rippleFlow;
+            trackingTerm = HYD_FlowStepTracking(state, filteredPressure, base, config.outputMax,
+                                                 input->flowToPumpSpeedGain);
+            if (trackingTerm > 0.0f) output->positiveTrackCandidate = trackingTerm;
+        }
+    }
+
     if (config.strategySpec->supportsIntegral && config.dt > 0.0 && config.ki > 0.0) {
         integralCandidate = integralTerm + config.ki * error * config.dt;
         if (config.integralLimit > 0.0) {
@@ -1395,6 +1450,15 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
     unsaturatedOutput = feedforwardFlow + proportionalTerm
                       + integralTerm + derivativeTerm + trackingTerm + rippleFlow;
     outputFlow = HYD_ClampReal(unsaturatedOutput, config.outputMin, config.outputMax);
+
+    if (output->positiveTrackCandidate > 0.0f) {
+        /* A positive candidate is only possible outside relief (outputMin = 0).
+         * Keep any unwinding, and omit positive integration on a veto. */
+        HYD_REAL old = state->flowStep.lastIntegral;
+        HYD_REAL base = feedforwardFlow + proportionalTerm + (integralTerm < old ? integralTerm : old)
+                      + derivativeTerm + rippleFlow;
+        output->untrackedFlow = HYD_ClampReal(base, config.outputMin, config.outputMax);
+    }
 
     /* Keep reverse flow semantics identical to the RBF path. */
     if (outputFlow < 0.0 &&

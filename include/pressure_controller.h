@@ -107,6 +107,8 @@ typedef struct {
     HYD_BOOL reliefActive;
     HYD_REAL referencePressureRate; /* bar/s, model path only */
     HYD_REAL rippleCompFlow;        /* L/min, model path only */
+    /* Same-scan fallback if diagnostics veto positive handover tracking. */
+    HYD_REAL positiveTrackCandidate, untrackedFlow;
 } HYD_PressureControllerOutput;
 
 typedef enum {

@@ -458,6 +458,9 @@ typedef HYD_REAL HYD_TIME;
 #ifndef HYD_CLAMP_TRACK_SCANS
 #define HYD_CLAMP_TRACK_SCANS 12U
 #endif
+#if HYD_CLAMP_TRACK_SCANS < 1 || HYD_CLAMP_TRACK_SCANS > 65535
+#error "HYD_CLAMP_TRACK_SCANS must fit a nonzero 16-bit countdown"
+#endif
 #ifndef HYD_CLAMP_STABLE_SCANS
 #define HYD_CLAMP_STABLE_SCANS 50U
 #endif

@@ -287,6 +287,74 @@ static void test_cap_reduction_preserves_partial_rise(void) {
     assert(step->active && step->admitted > 256);
 }
 
+/* Enter a PI scan with a known unsaturated base. At 120 bar Qff = 1.5,
+ * P = 0.6 * 17.5 = 10.5 and the last axis request permits 3 more L/min. */
+static HYD_REAL first_derate_case(HYD_REAL motion, HYD_BOOL derate, HYD_BOOL unwind) {
+    HYD_MotionControlFB fb;
+    HYD_PressureControllerState *s = &fb._pressureController;
+    start_push(&fb, HYD_DIRECTION_HOLD);
+    tick(&fb);
+    live_cap(&fb, 680.0f);
+    for (int i = 0; i < 4; ++i) tick(&fb);
+    assert(s->flowStep.active && !s->flowStep.rising);
+    fb._activeSegment.pressureDeadband = 0.0f;
+    fb._rampController.rampedPressure = 120.0f;
+    fb.AXIS_REF.pressure = s->previousFilteredPressure = 102.5f;
+    HYD_PressureController_ConfigureNotch(s, 0.0f, 102.5f);
+    s->pushActive = false;
+    s->referenceDelayPrimed = true;
+    s->referenceDelay[s->referenceDelayIndex] = unwind ? 101.5f : 120.0f;
+    s->flowStep.trackLeft = 11U;
+    s->flowStep.gap = 8.0f;
+    s->flowStep.preRequest = fb._lastCommandedFlow = 15.0f;
+    fb.PUMP_SPEED = 15.0f * GAIN;
+    fb._motionRate = -1.0f;
+    fb._motionPrevPosition = 1.0f;
+    fb.AXIS_REF.position = 1.0f + motion;
+    if (derate) {
+        fb._pressureCeilingCriteria.enableStartupSuppress = false;
+        fb._pressureCeilingCriteria.enableSwitchSuppress = false;
+        fb._pressureCeilingCriteria.debounceTime = 0.0f;
+        fb._activeSegment.pressureCeiling = 100.0f;
+    }
+    assert(!(fb.STATE.limitFlags & HYD_LIMIT_FLAG_DERATE));
+    HYD_REAL flow = tick(&fb) / GAIN;
+    assert(!!(fb.STATE.limitFlags & HYD_LIMIT_FLAG_DERATE) == derate);
+    assert(fabs(HYD_Debug_GetValue(3U) - fb.STATE.pressureLoop.feedbackFlow) < 1e-5f);
+    if (derate) {
+        assert(!s->flowStep.trackLeft && !s->flowStep.gap);
+        assert(fabs(flow * 2.0f - s->flowStep.preRequest) < 1e-5f);
+        if (unwind) {
+            assert(fabs(s->integralOutput + 0.004f) < 1e-5f);
+        } else {
+            assert(s->integralOutput == 0.0f);
+            if (motion < 0.0f) {
+                assert(fabs(fb.STATE.pressureLoop.feedbackFlow - 10.5f) < 1e-5f);
+                assert(fabs(fb.STATE.pressureLoop.outputFlow - 12.0f) < 1e-5f);
+                assert(fb.STATE.pressureLoop.saturated && fb._pressureRippleComp.lastClipped);
+            }
+        }
+        tick(&fb);
+        assert(!s->flowStep.trackLeft && !s->flowStep.gap);
+    }
+    HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
+    return flow;
+}
+
+static void test_first_derate_revokes_positive_tracking(void) {
+    HYD_REAL untracked = first_derate_case(0.0f, false, false);
+    HYD_REAL closing = first_derate_case(-0.001f, false, false);
+    HYD_REAL opening = first_derate_case(0.001f, false, false);
+    assert(fabs(untracked - 12.07f) < 1e-4f && opening == untracked);
+    assert(fabs(closing - untracked - 3.0f) < 1e-4f);
+    HYD_REAL control = first_derate_case(0.0f, true, false);
+    HYD_REAL derated = first_derate_case(-0.001f, true, false);
+    printf("105 tracking %.3f -> %.3f, first derate %.3f (control %.3f) L/min\n",
+           untracked, closing, derated, control);
+    assert(fabs(derated - 6.0f) < 1e-4f && derated <= control);
+    first_derate_case(0.0f, true, true);
+}
+
 static void test_derate_release(int recovering) {
     HYD_MotionControlFB fb;
     start_push(&fb, HYD_DIRECTION_HOLD);
@@ -465,6 +533,7 @@ int main(void) {
     test_live_cap_closed_loop(331);
     test_low_target_exit_cannot_increase_flow();
     test_cap_reduction_preserves_partial_rise();
+    test_first_derate_revokes_positive_tracking();
     test_derate_release(0);
     test_derate_release(1);
     test_non_clamp_or_directional_pressure();
