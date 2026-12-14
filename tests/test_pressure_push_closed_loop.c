@@ -42,6 +42,7 @@
 
 typedef struct {
     double kq;
+    double loadBar;
     double pressure;
     double speed;
     double stroke;
@@ -64,6 +65,7 @@ typedef struct {
 static void plant_reset(TogglePlant* plant, double kq, double p0) {
     memset(plant, 0, sizeof(*plant));
     plant->kq = kq;
+    plant->loadBar = LOAD_BAR;
     plant->pressure = p0;
     plant->history[0] = plant->history[1] = plant->history[2] = p0;
     plant->measured = p0;
@@ -85,8 +87,8 @@ static void plant_advance(TogglePlant* plant, double command) {
         double sink = 0.0;
         if (plant->stroke < STROKE_REV) {
             double load = (plant->stroke < STROKE_KNEE_REV)
-                ? LOAD_BAR
-                : LOAD_BAR * (STROKE_REV - plant->stroke) / (STROKE_REV - STROKE_KNEE_REV);
+                ? plant->loadBar
+                : plant->loadBar * (STROKE_REV - plant->stroke) / (STROKE_REV - STROKE_KNEE_REV);
             double room = (STROKE_REV - plant->stroke) * 60.0 / h;
             sink = (plant->pressure > load) ? (plant->pressure - load) / SINK_RESISTANCE : 0.0;
             if (sink > room) sink = room;
@@ -227,11 +229,12 @@ static void test_live_cap_during_push(void) {
     HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
 }
 
-static void test_live_cap_closed_loop(int edge) {
+static void test_live_cap_closed_loop(int edge, double loadBar, int repeat) {
     HYD_MotionControlFB fb;
     TogglePlant plant;
     HYD_MotionSegment segment = make_handle_segment(15.0);
     plant_reset(&plant, 2.0, 2.0);
+    plant.loadBar = loadBar;
     configure_fb(&fb, 60.0f);
     bind_105(&fb);
     segment.maxFlow = 510.0f / (HYD_REAL)GAIN;
@@ -240,13 +243,36 @@ static void test_live_cap_closed_loop(int edge) {
     assert(HYD_MotionControlFB_StartSegment(&fb, 0U, 0.0f));
     for (int k = 0; k < LP_SCANS; ++k) scan(&plant, &fb);
     live_target(&fb, 120.0);
-    for (int k = 0; k < edge; ++k) scan(&plant, &fb);
-    double previous = fb.PUMP_SPEED;
-    live_cap(&fb, 680.0f);
-    double rpm = scan(&plant, &fb);
-    printf("105 pressure step +%d ms %.3f -> %.3f rpm\n", edge, previous, rpm);
-    assert(rpm <= fmax(0.0, previous) + 56.68);
-    assert(fb._pressureController.flowStep.active);
+    int hit = -1, lastOut = -1;
+    double cap = 510, peak = 0, low = INFINITY, high = -INFINITY;
+    for (int k = 0; k < HP_SCANS; ++k) {
+        int offset = k - edge;
+        double previous = fb.PUMP_SPEED;
+        if (offset == 0 || (repeat && (offset == 10 || offset == 20))) {
+            cap = offset == 10 ? 510 : 680;
+            live_cap(&fb, cap);
+        }
+        double rpm = scan(&plant, &fb);
+        assert(rpm <= cap + 1e-3);
+        if (offset >= 0) assert(rpm <= fmax(0, previous) + 170.0 / 3 + 1e-3);
+        if (offset == 0) assert(fb._pressureController.flowStep.active);
+        /* Each rise takes three scans. The intervening cut must apply immediately. */
+        if (offset == 2 || (repeat && (offset == 10 || offset == 22))) {
+            assert(fabs(rpm - cap) < 1e-3);
+        }
+        double p = plant.measured;
+        peak = fmax(peak, p);
+        if (hit < 0 && p >= 120) hit = k;
+        if (fabs(p - 120) > 2) lastOut = k;
+        if (k >= HP_SCANS - 500) {
+            low = fmin(low, p);
+            high = fmax(high, p);
+        }
+    }
+    int settle = lastOut < hit ? 0 : lastOut + 1 - hit;
+    printf("105 +%d ms, load %.0f bar, repeat %d: t100 %d, peak %.6f, settle %d, pp %.6f\n",
+           edge, loadBar, repeat, hit, peak, settle, high - low);
+    assert(hit >= 0 && hit <= 1000 && peak <= 125 && settle <= 100);
     HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
 }
 
@@ -675,8 +701,12 @@ static void test_end_pressure_waits_for_target_while_pushing(void) {
 int main(void) {
     printf("Pressure push closed-loop tests (spec 2026-12-05)\n");
     test_live_cap_during_push();
-    test_live_cap_closed_loop(229);
-    test_live_cap_closed_loop(331);
+    for (int i = 0; i < 2; ++i) {
+        int edge = i ? 331 : 229;
+        test_live_cap_closed_loop(edge, LOAD_BAR, 0);
+        test_live_cap_closed_loop(edge, 108, 0);
+        test_live_cap_closed_loop(edge, 108, 1);
+    }
     test_low_target_exit_cannot_increase_flow();
     test_cap_reduction_preserves_partial_rise();
     test_first_derate_revokes_positive_tracking();

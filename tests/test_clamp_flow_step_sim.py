@@ -8,9 +8,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import pressure_loop_sim as sim
+from clamp_flow_step_metrics import flow_step_events
 
 CSV = ROOT / "docs/data_deg/1214/vofa_waveform_20261209_143101_auto-normal.csv"
 TIMES = dict(rise_ms=80, track_ms=12, recovery_ms=80)
+FINAL = dict(rise_ms=3, track_ms=12, recovery_ms=3)
+BUDGET = dict(max_recoveries=8, recovery_scans=750, stable_scans=50)
 
 
 def check_controls(rec):
@@ -148,25 +151,60 @@ class FlowStepTests(unittest.TestCase):
 
     def test_fast_offline_candidate(self):
         rec = sim.toggle_record(str(CSV), 120, 15)
-        times = dict(rise_ms=3, track_ms=12, recovery_ms=3)
         for label, kw in sim.toggle_robust():
             for step in (229, 331):
                 with self.subTest(plant=label, step=step):
-                    old = sim.run_flow_step(rec, kw, step, "legacy", **times)
-                    row = sim.run_flow_step(rec, kw, step, "full", **times, max_recoveries=8,
-                                            recovery_scans=750, stable_scans=50)
-                    self.assertEqual(sim.flow_step_failures(row, old, step, "full", **times), [])
+                    old = sim.run_flow_step(rec, kw, step, "legacy", **FINAL)
+                    row = sim.run_flow_step(rec, kw, step, "full", **FINAL, **BUDGET)
+                    self.assertEqual(sim.flow_step_failures(row, old, step, "full", **FINAL), [])
+                    self.assertLessEqual(row["max_up"], 170 / 3 + 1e-3)
                     if kw == {"load": 1.08}:
                         self.assertEqual(len(row["rejoin"]), 4)
-                        self.assertIn("rejoin", sim.flow_step_failures(old, old, step, "full", **times))
+                        self.assertIn("rejoin", sim.flow_step_failures(old, old, step, "full", **FINAL))
+
+    def test_jog_pressure_replay(self):
+        # Prescribed sensor pressure tests pump requests only. Warm up 60 LP scans.
+        for stamp, start, stop, step, expected in [
+            ("160607", 11260, 12892, 331, [366, 402, 443]),
+            ("160656", 13120, 14841, 229, [264, 299, 334, 370, 407, 446, 485]),
+        ]:
+            path = CSV.parent / f"vofa_waveform_20261210_{stamp}_jog-clamp-unstable.csv"
+            target, cap, pressure = np.loadtxt(path, delimiter=",", usecols=(3, 4, 9),
+                                              skiprows=start - 60 + 1, max_rows=stop - start + 60,
+                                              unpack=True)
+            self.assertEqual(len(pressure), stop - start + 60)
+            if stamp == "160607":  # One missing command just before HP.
+                target[59], cap[59] = 13, 20
+            g = sim.PLANT["g"]
+            for variant in ("legacy", "full"):
+                with self.subTest(stamp=stamp, variant=variant):
+                    ctrl = sim.PushController(push_min=60, kq=2, ksys=3.8, kp=0.6, ki=4, ilim=0.5,
+                                              relief=-300 / g, fix=True, notch=46)
+                    state = sim.FlowStep("full", g, **FINAL, **BUDGET)
+                    rpm, push = [], []
+                    for k, (t, percent, p) in enumerate(zip(target, cap, pressure)):
+                        ctrl.omax = 17 * percent / g
+                        if k < 60:
+                            ctrl.step(t, p)
+                            continue
+                        rpm.append(ctrl.step(t, p) if variant == "legacy" else state.step(ctrl, t, p))
+                        push.append(ctrl.pushing)
+                    events = flow_step_events(rpm, pressure[60:])
+                    self.assertEqual(len(events), len(expected) if variant == "legacy" else 0)
+                    rejoin = np.flatnonzero(np.diff(np.asarray(push, dtype=int)) == 1) + 1
+                    np.testing.assert_array_equal(rejoin, expected)
+                    if variant == "full":
+                        delta = np.diff(rpm)
+                        self.assertTrue(np.all(rpm <= 17 * cap[60:] + 1e-3))
+                        self.assertLessEqual(max(delta[step - 1:]), 170 / 3 + 1e-3)
+                        np.testing.assert_allclose(delta[rejoin - 1], 170 / 12, atol=1e-3)
 
     def test_recovery_rate_latches_on_measured_drop(self):
         g = sim.PLANT["g"]
         for peak, expected in [(107.99, 170 / 3), (108.0, 170 / 12)]:
             ctrl = sim.PushController(push_min=60, out_max=680 / g, kq=2, ksys=3.8,
                                       kp=0.6, ki=4, ilim=0.5)
-            state = sim.FlowStep("full", g, rise_ms=3, track_ms=12, recovery_ms=3,
-                                 max_recoveries=8, recovery_scans=750, stable_scans=50)
+            state = sim.FlowStep("full", g, **FINAL, **BUDGET)
             state.active = state.saw_push = ctrl.pushing = True
             state.admit = state.hard = ctrl.omax
             ctrl.ref = ctrl.prev_ref = ctrl.p_prev = peak
