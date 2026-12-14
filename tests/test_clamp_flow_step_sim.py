@@ -153,12 +153,38 @@ class FlowStepTests(unittest.TestCase):
             for step in (229, 331):
                 with self.subTest(plant=label, step=step):
                     old = sim.run_flow_step(rec, kw, step, "legacy", **times)
-                    row = sim.run_flow_step(rec, kw, step, "full", **times, max_recoveries=4,
+                    row = sim.run_flow_step(rec, kw, step, "full", **times, max_recoveries=8,
                                             recovery_scans=750, stable_scans=50)
                     self.assertEqual(sim.flow_step_failures(row, old, step, "full", **times), [])
                     if kw == {"load": 1.08}:
                         self.assertEqual(len(row["rejoin"]), 4)
                         self.assertIn("rejoin", sim.flow_step_failures(old, old, step, "full", **times))
+
+    def test_recovery_rate_latches_on_measured_drop(self):
+        g = sim.PLANT["g"]
+        for peak, expected in [(107.99, 170 / 3), (108.0, 170 / 12)]:
+            ctrl = sim.PushController(push_min=60, out_max=680 / g, kq=2, ksys=3.8,
+                                      kp=0.6, ki=4, ilim=0.5)
+            state = sim.FlowStep("full", g, rise_ms=3, track_ms=12, recovery_ms=3,
+                                 max_recoveries=8, recovery_scans=750, stable_scans=50)
+            state.active = state.saw_push = ctrl.pushing = True
+            state.admit = state.hard = ctrl.omax
+            ctrl.ref = ctrl.prev_ref = ctrl.p_prev = peak
+            ctrl.latched = ctrl.tgt = 120
+            ctrl.v = 1000
+            state.step(ctrl, 120, peak)
+            self.assertTrue(state.handover)
+            ctrl.ref = ctrl.prev_ref = 106
+            ctrl.v = ctrl.rate = 0
+            ctrl.dl = [106] * ctrl.nd
+            for _ in range(14):
+                previous = state.step(ctrl, 120, 100)
+                self.assertFalse(ctrl.pushing)
+            for pressure in (100, 101):
+                current = state.step(ctrl, 120, pressure)
+                self.assertTrue(ctrl.pushing)
+                self.assertAlmostEqual(current - previous, expected)
+                previous = current
 
     def test_synthetic(self):
         check_synthetic()

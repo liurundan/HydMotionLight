@@ -470,6 +470,11 @@ typedef HYD_REAL HYD_TIME;
 #ifndef HYD_CLAMP_RECOVERY_SCANS
 #define HYD_CLAMP_RECOVERY_SCANS 750U
 #endif
+#if HYD_CLAMP_STABLE_SCANS < 1 || HYD_CLAMP_STABLE_SCANS > 255 || \
+    HYD_CLAMP_MAX_RECOVERIES < 1 || HYD_CLAMP_MAX_RECOVERIES > 255 || \
+    HYD_CLAMP_RECOVERY_SCANS < 1 || HYD_CLAMP_RECOVERY_SCANS > 65535
+#error "Clamp hold and recovery budgets must fit their nonzero counters"
+#endif
 
 /* 压力段名义保压前馈（src/motion_control.c；docs/data_deg/bug3/105_PI低压模保提速方案.md §4）。
  * 配置了 ksys（参数 34）时前馈取参考压力下的泄漏流量 r/(ksys·G)；未辨识 ksys 的轴

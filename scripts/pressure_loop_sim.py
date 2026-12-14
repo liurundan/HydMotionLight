@@ -1068,7 +1068,7 @@ class PushController(HoldController):
             raised = self.latched is None or tgt > self.latched
             if not ((raised or self.lag >= PUSH_DWELL) and room > self.brake_distance(v)):
                 return super().step(tgt, pm)
-            if flow and not flow.begin_recovery():
+            if flow and not flow.begin_recovery(pm):
                 return super().step(tgt, pm)
             self.pushing, self.lag = True, 0
             self.pushes += 1
@@ -1195,7 +1195,8 @@ class FlowStep:
                  recovery_scans, stable_scans):
         self.variant = variant
         self.rise_step = 170.0 / rise_ms / gain
-        self.rec_step = 170.0 / recovery_ms / gain
+        self.rec_step = self.max_rec_step = 170.0 / recovery_ms / gain
+        self.peak_pressure = 0.0
         self.window = track_ms
         self.limit, self.budget, self.stable_scans = max_recoveries, recovery_scans, stable_scans
         self.recoveries = self.used = self.stable = self.left = 0
@@ -1205,13 +1206,15 @@ class FlowStep:
         self.closing = False  # No trusted displacement signal in the plant.
         self.hard = self.admit = self.pre = self.last = self.gap = self.term = 0.0
 
-    def begin_recovery(self):
+    def begin_recovery(self, pm):
         if self.settled:
             return False
         self.left = 0
         if self.variant == "full":
             if self.recoveries >= self.limit or self.used >= self.budget:
                 return False
+            collapse = self.peak_pressure - pm >= PUSH_LAG + PUSH_MARGIN
+            self.rec_step = self.max_rec_step * (0.25 if collapse else 1.0)
             self.recoveries += 1
             self.recovering = True
         return True
@@ -1257,7 +1260,11 @@ class FlowStep:
             self.admit = hard
         ctrl.flow_step = self if self.active else None
         old_i, relief = ctrl.I, ctrl.relief_on
+        if self.active and not ctrl.pushing:
+            self.peak_pressure = max(self.peak_pressure, pm)
         requested = ctrl.step(tgt, pm)
+        if self.handover:
+            self.peak_pressure = pm
         self.saw_push |= ctrl.pushing
         self.reached |= pm >= tgt
         if self.reached and not ctrl.pushing and not ctrl.relief_on and ctrl.ref == tgt and abs(tgt - pm) < 0.5:

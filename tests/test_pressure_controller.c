@@ -955,6 +955,180 @@ static void test_push_reenters_after_dwell_only_when_stalled(void) {
     }
 }
 
+static void test_clamp_recovery(HYD_REAL peak, HYD_REAL rise) {
+    const HYD_REAL gain = 1000.0f / (50.0f * 0.95f);
+    HYD_PressureControllerState s;
+    HYD_PressureFlowStepState *step = &s.flowStep;
+    HYD_PressurePushInput in = make_push_input(120, peak, 106);
+    HYD_PressurePushOutput out;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput pi;
+    HYD_MotionSegment segment = make_model_segment();
+    fill_model_input(&input, 0.001f);
+    input.flowToPumpSpeedGain = gain;
+    input.kqBarPerSecRpm = 2.0f;
+    input.systemGainBarPerRpm = 3.8f;
+    segment.pressureKp = 0.6f;
+    segment.pressureIntegralLimit = 0.5f;
+    HYD_PressureController_InitState(&s, peak, 0, 0);
+    step->valid = step->active = step->sawPush = true;
+    step->target = segment.targetPressure = 120;
+    step->preRequest = step->lastApplied = 200 / gain;
+    step->admitted = step->hardCap = input.outputMax = segment.maxFlow = 680 / gain;
+    s.pushActive = true;
+    s.pushRate = 1000;
+    HYD_PressureController_UpdatePush(&s, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_HANDOVER);
+    in.measuredPressure = s.previousFilteredPressure = 100;
+    s.pushRate = 0;
+    for (int k = 0; k < 14; ++k) {
+        HYD_PressureController_UpdatePush(&s, &in, &out);
+        assert(!s.pushActive);
+    }
+    in.referencePressure = 105;
+    HYD_PressureController_UpdatePush(&s, &in, &out);
+    assert(!s.pushActive && !s.pushLagCount);
+    in.referencePressure = 106;
+    for (int k = 1; k <= 15; ++k) {
+        HYD_PressureController_UpdatePush(&s, &in, &out);
+        if (k < 15) assert(!s.pushActive);
+    }
+    input.measuredPressure = input.targetPressure = out.seedPressure;
+    assert(out.action == HYD_PRESSURE_PUSH_ACTIVE && out.seedPressure == 100);
+    /* A same-scan relief request wins before a recovery is charged. */
+    HYD_PressureControllerState relief = s;
+    HYD_PressureController_Execute(&segment, &s, &input, &pi);
+    assert(fabs(pi.outputFlow * gain - (200 + rise)) < 0.001f);
+    assert(s.pushActive && step->recovering && step->recoveries == 1 && step->recoveryScans == 1);
+    assert(!step->trackLeft && !step->gap && pi.saturated && fabs(s.integralOutput) <= 0.50001f);
+    assert(HYD_Debug_GetValue(6U) == 1 && HYD_Debug_GetValue(3U) == pi.feedbackFlow);
+    assert(pi.feedbackFlow == pi.outputFlow - pi.feedforwardFlow);
+    /* The selected rate stays latched even if P starts to rise again. */
+    step->preRequest = pi.outputFlow;
+    input.measuredPressure = input.targetPressure = in.measuredPressure = 101;
+    HYD_PressureController_UpdatePush(&s, &in, &out);
+    HYD_PressureController_Execute(&segment, &s, &input, &pi);
+    assert(fabs(pi.outputFlow * gain - (200 + 2 * rise)) < 0.001f);
+    assert(step->recoveries == 1 && step->recoveryScans == 2);
+    /* A tighter admitted cap still wins if the upstream limit is higher. */
+    HYD_PressureControllerState limited = s;
+    limited.flowStep.admitted = pi.outputFlow;
+    limited.flowStep.preRequest = pi.outputFlow;
+    HYD_PressureController_UpdatePush(&limited, &in, &out);
+    HYD_PressureController_Execute(&segment, &limited, &input, &pi);
+    assert(pi.outputFlow == limited.flowStep.admitted && limited.flowStep.recovering);
+    in.measuredPressure = 119;
+    HYD_PressureController_UpdatePush(&s, &in, &out);
+    assert(out.action == HYD_PRESSURE_PUSH_HANDOVER && !step->recovering && step->trackLeft);
+    assert(step->recoveryScans == 2);
+
+    input.targetPressure = 90;
+    input.measuredPressure = 100;
+    HYD_PressureController_Execute(&segment, &relief, &input, &pi);
+    assert(pi.reliefActive && !relief.pushActive && HYD_Debug_GetValue(6U) == 0);
+    assert(!relief.flowStep.recoveries && !relief.flowStep.recoveryScans);
+    assert(relief.flowStep.active && !relief.flowStep.recovering && !relief.flowStep.trackLeft);
+    in.measuredPressure = 100;
+    input.targetPressure = 106;
+    HYD_PressureController_UpdatePush(&relief, &in, &out);
+    HYD_PressureController_Execute(&segment, &relief, &input, &pi);
+    assert(!pi.reliefActive && !relief.pushLagCount);
+    for (int i = 0; i < 14; ++i) {
+        HYD_PressureController_UpdatePush(&relief, &in, &out);
+        assert(!relief.pushActive);
+    }
+    HYD_PressureController_UpdatePush(&relief, &in, &out);
+    assert(relief.pushActive);
+}
+
+static void test_clamp_recovery_budget(void) {
+    HYD_MotionSegment segment = make_model_segment();
+    HYD_PressureControllerState s;
+    HYD_PressurePushInput in = make_push_input(120, 100, 106);
+    HYD_PressurePushOutput out;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput pi;
+    fill_model_input(&input, 0.001f);
+    input.targetPressure = input.measuredPressure = 100;
+    segment.targetPressure = 120;
+    for (int byTime = 0; byTime <= 1; ++byTime) {
+        HYD_PressureController_InitState(&s, 100, 0, 0);
+        HYD_PressureFlowStepState *step = &s.flowStep;
+        step->target = 120;
+        step->valid = step->active = step->sawPush = true;
+        step->admitted = step->hardCap = input.outputMax;
+        step->recoveries = HYD_CLAMP_MAX_RECOVERIES - 1;
+        step->recoveryScans = byTime ? HYD_CLAMP_RECOVERY_SCANS - 3 : 0;
+        s.pushLagCount = 14;
+        for (int i = 0; i < 3; ++i) {
+            HYD_PressureController_UpdatePush(&s, &in, &out);
+            HYD_PressureController_Execute(&segment, &s, &input, &pi);
+            assert(s.pushActive && pi.outputFlow > 0 && step->recoveries == HYD_CLAMP_MAX_RECOVERIES);
+            step->preRequest = pi.outputFlow;
+        }
+        assert(step->recoveryScans == (byTime ? HYD_CLAMP_RECOVERY_SCANS : 3));
+        if (!byTime) in.measuredPressure = 118;
+        HYD_PressureController_UpdatePush(&s, &in, &out);
+        assert(out.action == HYD_PRESSURE_PUSH_HANDOVER && !step->recovering);
+        in.measuredPressure = 100;
+        s.pushRate = 0;
+        for (int i = 0; i < 30; ++i) {
+            HYD_PressureController_UpdatePush(&s, &in, &out);
+            assert(!s.pushActive);
+        }
+        assert(step->exhausted && !step->settled && !step->reached);
+        HYD_PressureController_PrepareFlowStep(&s, 130, 25, 25, 0, 20, true);
+        in.targetPressure = 130;
+        in.targetRaised = true;
+        HYD_PressureController_UpdatePush(&s, &in, &out);
+        assert(s.pushActive && !step->exhausted && !step->recoveries && !step->recoveryScans);
+        in = make_push_input(120, 100, 106);
+    }
+}
+
+static void test_clamp_stable_hold_and_relief(void) {
+    HYD_MotionSegment segment = make_model_segment();
+    HYD_PressureControllerState s;
+    HYD_PressureControllerInput input;
+    HYD_PressureControllerOutput pi;
+    HYD_PressurePushInput in = make_push_input(120, 100, 120);
+    HYD_PressurePushOutput out;
+    fill_model_input(&input, 0.001f);
+    HYD_PressureController_InitState(&s, 119.8f, 0, 0);
+    HYD_PressureFlowStepState *step = &s.flowStep;
+    step->target = input.targetPressure = segment.targetPressure = 120;
+    step->valid = step->active = step->sawPush = true;
+    step->recoveries = 1;
+    step->recoveryScans = 3;
+    for (int i = 0; i < 200; ++i) {
+        input.measuredPressure = i < 100 ? 118.5f : 119.8f;
+        HYD_PressureController_Execute(&segment, &s, &input, &pi);
+    }
+    assert(!step->reached && !step->settled);
+    input.measuredPressure = 120;
+    for (int i = 0; i < 49; ++i) HYD_PressureController_Execute(&segment, &s, &input, &pi);
+    assert(step->reached && !step->settled);
+    input.measuredPressure = 119.5f;
+    HYD_PressureController_Execute(&segment, &s, &input, &pi);
+    assert(!step->stableScans);
+    input.measuredPressure = 119.8f;
+    for (int i = 0; i < 50; ++i) HYD_PressureController_Execute(&segment, &s, &input, &pi);
+    assert(step->settled);
+    input.measuredPressure = 125;
+    HYD_PressureController_Execute(&segment, &s, &input, &pi);
+    assert(pi.reliefActive && pi.outputFlow < 0 && !step->stableScans);
+    input.measuredPressure = 100;
+    HYD_PressureController_Execute(&segment, &s, &input, &pi);
+    assert(!pi.reliefActive && step->settled && step->recoveries == 1 && step->recoveryScans == 3);
+    for (int i = 0; i < 30; ++i) HYD_PressureController_UpdatePush(&s, &in, &out);
+    assert(!s.pushActive);
+    step->active = false;
+    HYD_PressureController_PrepareFlowStep(&s, 120, 35, 35, 0, 20, true);
+    assert(!step->active);
+    for (int i = 0; i < 15; ++i) HYD_PressureController_UpdatePush(&s, &in, &out);
+    assert(s.pushActive);
+}
+
 static void test_push_leaves_on_lowered_target_or_relief(void) {
     HYD_PressureControllerState state;
     HYD_PressurePushInput in;
@@ -1056,6 +1230,10 @@ int main(void) {
     test_push_enters_on_raised_target_and_execute_outputs_cap();
     test_push_hands_over_with_lead_and_ramped_delay_line();
     test_push_reenters_after_dwell_only_when_stalled();
+    test_clamp_recovery(107.99f, 170.0f / 3);
+    test_clamp_recovery(108.0f, 170.0f / 12);
+    test_clamp_recovery_budget();
+    test_clamp_stable_hold_and_relief();
     test_push_leaves_on_lowered_target_or_relief();
     test_notch_acts_on_model_error_only();
     puts("Pressure controller tests passed.");

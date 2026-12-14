@@ -42,12 +42,18 @@ typedef struct {
  * lastApplied is the previous final command. Both are in L/min. */
 typedef struct {
     HYD_REAL target, rawCap, hardCap, admitted, lastApplied, preRequest;
-    HYD_REAL gap, lastIntegral;
-    HYD_UINT16 stableScans, recoveryScans, trackLeft;
-    HYD_UINT8 recoveries;
+    HYD_REAL gap, lastIntegral, peakPressure;
+    HYD_UINT16 recoveryScans, trackLeft;
+    HYD_UINT8 recoveries, stableScans;
+    HYD_BOOL recoveryPending, gentleRecovery;
     HYD_BOOL valid, sawPush, active, rising, recovering, settled, exhausted;
     HYD_BOOL capReduced, reverseMotion, reached, wasLimited, reconnect;
 } HYD_PressureFlowStepState;
+
+/* One rate for the pre-protection request and the final pump guard. */
+static inline HYD_REAL HYD_ClampRecoveryRate(const HYD_PressureFlowStepState* step) {
+    return step->gentleRecovery ? 0.25f * HYD_CLAMP_RECOVERY_RPM_S : HYD_CLAMP_RECOVERY_RPM_S;
+}
 
 typedef struct {
     HYD_BOOL initialized;

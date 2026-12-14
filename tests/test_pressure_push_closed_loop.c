@@ -22,6 +22,7 @@
 
 #include "debug_values.h"
 #include "motion_control.h"
+#include "safety_state_manager.h"
 #include "fixtures/toggle_105.h"
 
 #define DT 0.001
@@ -385,6 +386,151 @@ static void test_derate_release(int recovering) {
     HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
 }
 
+/* A, HP scans 342..367. Pressure is prescribed here to exercise the real
+ * brake, measured peak and re-entry logic independently of the plant. */
+static void test_measured_recovery(void) {
+    const HYD_REAL measured[] = {
+        112.6429f, 113.5688f, 114.4907f, 115.2421f, 115.5952f, 115.6521f,
+        115.4511f, 115.2315f, 114.7341f, 114.0212f, 112.8109f, 111.3876f,
+        109.6085f, 107.7606f, 105.9259f, 104.3214f, 103.0172f, 101.8902f,
+        100.9656f, 100.1111f, 99.3161f, 98.5079f, 97.8228f, 97.3862f,
+        97.2844f, 97.4167f
+    };
+    HYD_MotionControlFB fb;
+    HYD_PressureControllerState *s = &fb._pressureController;
+    start_push(&fb, HYD_DIRECTION_HOLD);
+    tick(&fb);
+    live_cap(&fb, 680);
+    for (int i = 0; i < 4; ++i) tick(&fb);
+    s->previousFilteredPressure = 111.672f;
+    s->pushRate = (285.72f - 100 * (measured[0] - 111.672f)) / 0.9f;
+    for (int i = 0; i < 26; ++i) {
+        fb.AXIS_REF.pressure = measured[i];
+        HYD_REAL pre = s->flowStep.preRequest;
+        /* Simulate a smaller previous downstream request before recovery. */
+        if (i == 24) fb._lastCommandedFlow = 100 / GAIN;
+        HYD_REAL previous = fb._lastCommandedFlow;
+        HYD_REAL rpm = tick(&fb);
+        if (i < 24) {
+            assert(!s->pushActive);
+        } else {
+            assert(s->pushActive && s->flowStep.recovering && s->flowStep.recoveries == 1);
+            assert(fabs((s->flowStep.preRequest - pre) * GAIN - 170.0 / 12) < 0.01);
+            assert(fabs(rpm - previous * GAIN - 170.0 / 12) < 0.01);
+            assert(fabs(fb.STATE.references.flowReference * GAIN - rpm) < 0.01);
+            assert(fb.STATE.references.pressureReference == 120 && fb._rampController.rampedPressure == measured[i]);
+            assert(HYD_Debug_GetValue(6) == 1);
+        }
+    }
+    live_cap(&fb, 510);
+    HYD_REAL previous = fb.PUMP_SPEED;
+    assert(tick(&fb) <= previous + 0.01);
+    assert(s->flowStep.recoveries == 1 && s->flowStep.recoveryScans == 3);
+    HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
+}
+
+/* Exercise the same exits during the cap rise, handover and recovery. */
+static void test_clamp_interruptions(void) {
+    enum { RISE, HANDOVER, RECOVERY };
+    enum { CAP, LOWER, LOW, ZERO, STOP, ABORT, DISABLE, FAULT, TAKEOVER, PAUSE };
+    for (int phase = RISE; phase <= RECOVERY; ++phase) {
+        for (int exit = CAP; exit <= PAUSE; ++exit) {
+            HYD_MotionControlFB fb;
+            HYD_PressureControllerState *s = &fb._pressureController;
+            HYD_PressureFlowStepState *step = &s->flowStep;
+            start_push(&fb, HYD_DIRECTION_HOLD);
+            tick(&fb);
+            live_cap(&fb, 680);
+            tick(&fb);
+            assert(step->active && step->rising);
+            if (phase >= HANDOVER) {
+                fb.AXIS_REF.pressure = 110;
+                tick(&fb);
+                assert(!s->pushActive && step->trackLeft);
+            }
+            if (phase == RECOVERY) {
+                fb.AXIS_REF.pressure = s->previousFilteredPressure = 100;
+                s->pushRate = 0;
+                for (int i = 0; i < 15; ++i) tick(&fb);
+                assert(step->recovering && step->recoveryScans == 1);
+            }
+            HYD_REAL previous = fb.PUMP_SPEED;
+            if (exit == CAP) {
+                live_cap(&fb, 300);
+                assert(tick(&fb) <= fmin(300, fmax(0, previous)) + 0.01);
+                assert(step->active && !step->trackLeft);
+            } else if (exit == LOWER || exit == LOW || exit == ZERO) {
+                live_target(&fb, exit == LOWER ? 105 : exit == LOW ? 13 : 0);
+                assert(tick(&fb) <= fmax(0, previous) + 0.01);
+                if (exit == ZERO) assert(s->previousOutput < 0 && s->reliefActive && fb.PUMP_SPEED < previous);
+            } else if (exit == STOP) {
+                fb.AXIS_REF.velocity = 10;
+                assert(HYD_MotionControlFB_Stop(&fb, fb.AXIS_REF.timestamp, 20));
+                assert(tick(&fb) == 0 && fb._isStopping);
+            } else if (exit == ABORT) {
+                assert(HYD_MotionControlFB_Abort(&fb));
+                assert(tick(&fb) == 0);
+            } else if (exit == DISABLE || exit == FAULT) {
+                if (exit == DISABLE) {
+                    HYD_SafetyStateManager_ApplyDisabledState(&fb);
+                } else {
+                    fb.AXIS_REF.pressure = NAN;
+                    HYD_MotionControlFB_Cycle(&fb);
+                    assert(fb.STATE.faultActive);
+                }
+                assert(fb.PUMP_SPEED == 0 && !step->valid && !step->recoveryScans);
+                HYD_MotionControlFB_SoftReset(&fb);
+            } else if (exit == PAUSE) {
+                assert(HYD_MotionControlFB_Hold(&fb));
+                assert(tick(&fb) == 0);
+                assert(HYD_MotionControlFB_Resume(&fb));
+                assert(tick(&fb) <= 56.68f && !s->pushActive && step->active);
+                assert(!step->trackLeft && !step->recovering && step->recoveries == (phase == RECOVERY));
+            }
+            if (exit != CAP && exit != TAKEOVER && exit != PAUSE) {
+                assert(!step->active && !step->rising && !step->trackLeft && !step->recoveryScans);
+            }
+            fb.AXIS_REF.pressure = 80;
+            HYD_MotionSegment next = make_handle_segment(120);
+            assert(HYD_MotionControlFB_StartDirectCommand(&fb, HYD_DIRECT_CMD_PRESSURE_HANDLE, &next,
+                NULL, HYD_BUFFER_MODE_ABORT, fb.AXIS_REF.timestamp) == HYD_DIRECT_START_STARTED);
+            assert(fabs(tick(&fb) - 680) < 0.01 && !step->active && !step->recoveries);
+            HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
+        }
+    }
+}
+
+static void test_resume_clamp_event(void) {
+    HYD_MotionControlFB fb;
+    HYD_PressureControllerState *s = &fb._pressureController;
+    start_push(&fb, HYD_DIRECTION_HOLD);
+    tick(&fb);
+    live_cap(&fb, 680);
+    tick(&fb);
+    live_cap(&fb, 510);
+    assert(fabs(tick(&fb) - 510) < 0.01);
+    s->flowStep.recoveries = 2;
+    s->flowStep.recoveryScans = 45;
+    s->flowStep.recovering = true;
+    s->flowStep.exhausted = true;
+    assert(HYD_MotionControlFB_Hold(&fb));
+    for (int i = 0; i < 5; ++i) assert(tick(&fb) == 0);
+    assert(s->flowStep.recoveryScans == 45);
+    fb.AXIS_REF.flow = 20;
+    fb._activeSegment.targetFlow = 15;
+    assert(HYD_MotionControlFB_Resume(&fb));
+    for (int i = 0; i < 40; ++i) {
+        HYD_REAL prev = fb.PUMP_SPEED;
+        HYD_REAL rpm = tick(&fb);
+        assert(rpm >= 0 && rpm <= prev + 56.68f);
+        assert(!s->pushActive && !s->trackingRequested && !s->flowStep.recovering);
+        assert(s->flowStep.active && s->flowStep.exhausted && !s->flowStep.rising);
+        assert(s->flowStep.recoveries == 2 && s->flowStep.recoveryScans == 45);
+    }
+    assert(fb.PUMP_SPEED > 0);
+    HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
+}
+
 static void test_non_clamp_or_directional_pressure(void) {
     const HYD_MotionDirection directions[] = {HYD_DIRECTION_EXTEND, HYD_DIRECTION_RETRACT,
         HYD_DIRECTION_HOLD, HYD_DIRECTION_HOLD, HYD_DIRECTION_HOLD};
@@ -536,6 +682,9 @@ int main(void) {
     test_first_derate_revokes_positive_tracking();
     test_derate_release(0);
     test_derate_release(1);
+    test_clamp_interruptions();
+    test_measured_recovery();
+    test_resume_clamp_event();
     test_non_clamp_or_directional_pressure();
     test_without_push_reproduces_slow_rise();
     test_push_meets_targets_across_kq();

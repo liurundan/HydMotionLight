@@ -763,6 +763,33 @@ static void HYD_StopPush(HYD_PressureControllerState* state)
 {
     state->pushActive = HYD_FALSE;
     state->pushLagCount = 0U;
+    state->flowStep.recovering = state->flowStep.recoveryPending = HYD_FALSE;
+    state->flowStep.gentleRecovery = HYD_FALSE;
+}
+
+/* Require a measured crossing before counting consecutive in-pressure scans.
+ * An unchanged cap records stable history but never inhibits legacy push. */
+static void HYD_UpdateClampHold(HYD_PressureControllerState* state,
+                                const HYD_PressureControllerInput* input)
+{
+    HYD_PressureFlowStepState* step = &state->flowStep;
+    if (!step->valid) return;
+    if (input->measuredPressure >= step->target) step->reached = true;
+    if (state->reliefActive && step->active) {
+        HYD_StopPush(state);
+        HYD_CancelFlowStepTracking(step);
+        step->reconnect = true;
+    }
+    if (!step->reached || state->pushActive || state->reliefActive ||
+        input->targetPressure != step->target || fabs(input->measuredPressure - step->target) >= 0.5f) {
+        step->stableScans = 0U;
+    } else if (step->stableScans < HYD_CLAMP_STABLE_SCANS) {
+        if (++step->stableScans == HYD_CLAMP_STABLE_SCANS) {
+            step->settled = true;
+            step->rising = false;
+            HYD_CancelFlowStepTracking(step);
+        }
+    }
 }
 
 /* Motion flow feed (docs/data_deg/bug3/105_PI低压模保提速方案.md §3): while the
@@ -952,6 +979,7 @@ void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
     HYD_REAL target;
     HYD_REAL rate;
     HYD_REAL room;
+    HYD_PressureFlowStepState* step;
     unsigned int index;
 
     if (output == NULL) return;
@@ -960,6 +988,7 @@ void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
     output->seedRate = 0.0f;
     if (state == NULL || input == NULL) return;
 
+    step = &state->flowStep;
     pressure = input->measuredPressure;
     target = input->targetPressure;
     if (!state->initialized || !isfinite(pressure) || !isfinite(target)) {
@@ -970,6 +999,9 @@ void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
     /* Push-only rate: Execute leaves the last scan's pressure in previousFilteredPressure. */
     state->pushRate += HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA *
         ((pressure - state->previousFilteredPressure) * (1.0f / HYD_PUSH_DT) - state->pushRate);
+    if (step->active && !state->pushActive && pressure > step->peakPressure) {
+        step->peakPressure = pressure;
+    }
     if (!input->allowed || !(input->minTargetPressure > 0.0f) ||
         target < input->minTargetPressure ||
         target < HYD_THRESH_PRESSURE_ZERO_TARGET_BAR || target < pressure || state->reliefActive) {
@@ -981,6 +1013,7 @@ void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
     room = target - pressure;
     output->seedRate = rate;
     if (!state->pushActive) {
+        HYD_BOOL raised = input->targetRaised && !step->active;
         HYD_BOOL lagging = (input->referencePressure - pressure > HYD_THRESH_PRESSURE_PUSH_LAG_BAR) &&
                            (state->pushRate < HYD_THRESH_PRESSURE_PUSH_STALL_RATE);
         if (!lagging) {
@@ -988,23 +1021,38 @@ void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
         } else if (state->pushLagCount < 255U) {
             ++state->pushLagCount;
         }
-        if (!((input->targetRaised ||
-               state->pushLagCount >= (HYD_UINT8)HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS) &&
-              room > HYD_PushBrakeDistance(rate))) {
+        if ((!raised && state->pushLagCount < (HYD_UINT8)HYD_THRESH_PRESSURE_PUSH_DWELL_SCANS) ||
+            !(room > HYD_PushBrakeDistance(rate))) {
             return;
+        }
+        if (step->active) {
+            if (step->settled || step->exhausted) return;
+            if (step->recoveries >= HYD_CLAMP_MAX_RECOVERIES ||
+                step->recoveryScans >= HYD_CLAMP_RECOVERY_SCANS) {
+                step->exhausted = true;
+                return;
+            }
+            HYD_CancelFlowStepTracking(step);
+            /* Latch only at re-entry. A real pressure collapse warrants a
+             * gentler recovery than a reference outrunning the measurement. */
+            step->gentleRecovery = step->peakPressure - pressure >=
+                HYD_THRESH_PRESSURE_PUSH_LAG_BAR + HYD_THRESH_PRESSURE_PUSH_MARGIN_BAR;
+            step->recoveryPending = true;
         }
         state->pushActive = HYD_TRUE;
         state->pushLagCount = 0U;
-    } else if (room <= HYD_PushBrakeDistance(rate)) {
+    } else if (room <= HYD_PushBrakeDistance(rate) ||
+               (step->recovering && step->recoveryScans >= HYD_CLAMP_RECOVERY_SCANS)) {
         /* Handover: lead the reference by the loop delay Td and fill the delay
          * line along the measured slope, oldest entry = P. The delayed
          * reference then starts at P with slope v and the PI sees no error
          * step (spec 2026-12-05 §4.1, rev 2). */
         HYD_StopPush(state);
         output->action = HYD_PRESSURE_PUSH_HANDOVER;
-        if (state->flowStep.active) {
-            state->flowStep.trackLeft = HYD_CLAMP_TRACK_SCANS;
-            state->flowStep.gap = 0.0f;
+        if (step->active) {
+            step->peakPressure = pressure;
+            step->trackLeft = HYD_CLAMP_TRACK_SCANS;
+            step->gap = 0.0f;
         }
         output->seedPressure = (pressure + rate * HYD_PUSH_TD < target)
             ? pressure + rate * HYD_PUSH_TD : target;
@@ -1199,6 +1247,7 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
     }
 
     HYD_UpdateReliefState(state, input);
+    HYD_UpdateClampHold(state, input);
     HYD_ResolvePressureControllerConfig(segment, state, input, &config);
 
     /* Model path: the feedback compares against the reference delayed by the
@@ -1340,7 +1389,23 @@ void HYD_PressureController_Execute(const HYD_MotionSegment* segment,
     if (modelActive && state->pushActive) {
         /* Push (spec 2026-12-05 §4.1): segment flow cap, integral held,
          * ripple learning frozen; motion_control keeps the reference on P. */
+        HYD_PressureFlowStepState* step = &state->flowStep;
         outputFlow = config.outputMax;
+        /* Charge only requests that survived this scan's relief decision. */
+        if (step->recoveryPending) {
+            step->recoveryPending = false;
+            step->recovering = true;
+            ++step->recoveries;
+        }
+        if (step->recovering) {
+            HYD_REAL rate = HYD_ClampRecoveryRate(step);
+            if (step->rising && rate > HYD_CLAMP_RISE_RPM_S) rate = HYD_CLAMP_RISE_RPM_S;
+            HYD_REAL delta = step->capReduced ? 0.0f : rate * HYD_PUSH_DT / input->flowToPumpSpeedGain;
+            HYD_REAL limit = (step->preRequest > 0.0f ? step->preRequest : 0.0f) + delta;
+            if (limit > step->admitted) limit = step->admitted;
+            if (outputFlow > limit) outputFlow = limit;
+            if (++step->recoveryScans >= HYD_CLAMP_RECOVERY_SCANS) step->exhausted = true;
+        }
         output->integralTerm = state->integralOutput;
         output->feedbackFlow = outputFlow - feedforwardFlow;
         output->unsaturatedOutputFlow = outputFlow;

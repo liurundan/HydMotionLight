@@ -2290,9 +2290,28 @@ static HYD_BOOL HYD_ResumeHeldSegment(HYD_MotionControlFB* fb,
 
     fb->_holdStateTime = 0.0;
     fb->SEGMENT_COMPLETED = false;
-    if (!HYD_PrimeSegmentControllers(fb, &fb->_activeSegment, timestamp,
-                                     true)) {
+    HYD_PressureFlowStepState history = fb->_pressureController.flowStep;
+    HYD_BOOL resumeStep = history.active && history.target == fb->_activeSegment.targetPressure &&
+        fb->_directOwnerKind == HYD_DIRECT_CMD_PRESSURE_HANDLE && HYD_MotionControlFB_GetDirectCommandId(fb);
+    if (!HYD_PrimeSegmentControllers(fb, &fb->_activeSegment, timestamp, !resumeStep)) {
         return false;
+    }
+    if (resumeStep) {
+        /* Hold applied zero. Neither stale flow feedback nor the pre-Hold
+         * command may seed this target's first request after re-priming. */
+        HYD_PressureFlowStepState* step = &fb->_pressureController.flowStep;
+        fb->_lastCommandedFlow = fb->_pressureController.previousOutput = 0.0f;
+        fb->_pressureController.trackingRequested = false;
+        step->valid = step->active = step->reconnect = true;
+        step->sawPush = history.sawPush;
+        step->target = history.target;
+        step->rawCap = fb->_activeSegment.maxFlow;
+        step->hardCap = step->admitted = HYD_ResolvePressureOutputMax(fb, &fb->_activeSegment);
+        step->recoveries = history.recoveries;
+        step->recoveryScans = history.recoveryScans;
+        step->reached = history.reached;
+        step->settled = history.settled;
+        step->exhausted = history.exhausted;
     }
     HYD_StateReporter_SetSegmentTag(fb, fb->_activeSegment.segmentTag);
     HYD_StateReporter_SetSegmentSource(fb, fb->_activeSegmentSource);
@@ -2736,6 +2755,7 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
     /* A stopped pressure segment has no velocity or pressure setpoint.
      * Leave its pump request at zero while protection and Stop keep scanning. */
     if (fb->_isStopping && segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP) {
+        memset(&fb->_pressureController.flowStep, 0, sizeof(fb->_pressureController.flowStep));
         plannerOutput->direction = HYD_DIRECTION_HOLD;
         pressureOutput->appliedStrategy = HYD_PRESSURE_CONTROLLER_NONE;
         executionReference->elapsedTime = elapsed;
@@ -3639,8 +3659,9 @@ static void HYD_LimitClampFlowStep(HYD_MotionControlFB* fb, HYD_REAL gain,
         (step->capReduced || step->rising || step->recovering || step->reconnect)) {
         HYD_REAL rate = HYD_CLAMP_RISE_RPM_S;
         if (step->recovering) {
+            HYD_REAL recoveryRate = HYD_ClampRecoveryRate(step);
             rate = (step->rising || step->reconnect)
-                ? HYD_MotionUtils_MinReal(rate, HYD_CLAMP_RECOVERY_RPM_S) : HYD_CLAMP_RECOVERY_RPM_S;
+                ? HYD_MotionUtils_MinReal(rate, recoveryRate) : recoveryRate;
         }
         HYD_REAL delta = step->capReduced ? 0.0f : rate * HYD_DEFAULT_RBF_PID_SAMPLING_PERIOD / gain;
         HYD_REAL limit = HYD_MotionUtils_MinReal(step->admitted, step->lastApplied + delta);

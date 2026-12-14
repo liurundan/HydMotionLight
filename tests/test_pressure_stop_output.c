@@ -5,6 +5,7 @@
 
 #include "motion_control.h"
 #include "motion_interface.h"
+#include "fixtures/toggle_105.h"
 
 extern HYD_MotionControlFB* __MK_GetPublic_MotionControlFB(int index);
 
@@ -173,6 +174,42 @@ static int check_stop(const char* name, HYD_REAL target, HYD_REAL measured,
     return 0;
 }
 
+static void check_clamp_underpressure_stop(void) {
+    PressureAxis axis = {0}, peer = {0};
+    HYD_STOP stop = {0};
+    __HydMotion_framework_Init();
+    init_axis(&axis, 120, 80, 0);
+    bind_105(axis.fb);
+    configure(&axis, HYD_PARAM_PRESSURE_CONTROLLER_TYPE, HYD_PRESSURE_CONTROLLER_PI);
+    configure(&axis, HYD_PARAM_KSYS_BAR_PER_RPM, 3.8f);
+    configure(&axis, HYD_PARAM_KQ_BAR_PER_S_RPM, 2);
+    configure(&axis, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 60);
+    configure(&axis, HYD_PARAM_TIMEOUT_LIMIT, 0.1f);
+    start_axis(&peer, 55, 55, 0);
+    HYD_PressureFlowStepState *step = &axis.fb->_pressureController.flowStep;
+    for (int i = 1; i <= 1000; ++i) {
+        if (i == 5) axis.pressure.FLOWLIMITPERCENT.value = 40;
+        if (i == 10) axis.feedback.ACT_PRESSURE.value = 110;
+        if (i == 11) axis.feedback.ACT_PRESSURE.value = 100;
+        scan_axis(&axis, i);
+        scan_axis(&peer, i);
+        __HydMotion_framework_Publish();
+        assert(axis.pressure.ACTIVE.value && !axis.pressure.INPRESSURE.value && !axis.pressure.DONE.value);
+        assert(!axis.fb->DIAGNOSTIC.timeout && !peer.fb->_pressureController.flowStep.recoveryScans);
+    }
+    /* Manual pressure has no motion watchdog, even when configured globally. */
+    assert(axis.fb->_activeSegment.timeoutLimit == 0 && axis.fb->_activeSegment.endCondition == HYD_END_MANUAL);
+    assert(step->active && step->exhausted && step->recoveryScans == HYD_CLAMP_RECOVERY_SCANS);
+    assert(!step->settled && !axis.fb->_pressureController.pushActive && axis.fb->PUMP_SPEED > 0);
+    stop.EN.value = stop.EXECUTE.value = true;
+    stop.AXISID.value = axis.pressure.AXISID.value;
+    stop.DECELERATION.value = 20;
+    __mcl_cmd_Stop(&stop);
+    assert(stop.BUSY.value && !stop.ERROR.value && !step->active && !step->recoveryScans);
+    assert(axis.fb->PUMP_SPEED == 0 && pump_request() == peer.fb->PUMP_SPEED && peer.fb->PUMP_SPEED > 0);
+    HYD_ToggleMechanismPool_Release(axis.fb->mechanismSlot);
+}
+
 static void check_position_to_relief_stop(void) {
     PressureAxis axis = {0};
     HYD_MOVECONTINUOUSABSOLUTE move = {0};
@@ -228,6 +265,7 @@ int main(void) {
     failures += check_stop("relief complete, cylinder moving", 0.0f, 0.0f, 75.0f, 0, false);
     failures += check_stop("relief complete, stationary", 0.0f, 0.0f, 0.0f, 0, false);
     failures += check_stop("relief with another axis supplying flow", 0.0f, 18.8f, 150.0f, -1, true);
+    check_clamp_underpressure_stop();
     check_position_to_relief_stop();
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
