@@ -1236,7 +1236,7 @@ class FlowStep:
         if not self.left:
             self.gap = 0.0
         if term > 0:
-            term = min(term, max(0, headroom)) if closing and not braking else 0.0
+            term = min(term, max(0, headroom)) if base > 0 and closing and not braking else 0.0
         self.term = max(-max(base, 0), term)
         return self.term
 

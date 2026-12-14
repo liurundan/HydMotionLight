@@ -110,6 +110,10 @@ def check_synthetic():
     state.pre = state.last = 20
     assert state.track(12, handover=True, braking=True, closing=True) == 0
     state.pre = state.last = 12
+    for base in (0, -1):
+        left = state.left
+        assert state.track(base, handover=False, braking=False, closing=True) == 0
+        assert state.left == left - 1
     assert 0 < state.track(9, handover=False, braking=False, closing=True) <= 3
     assert state.track(9, handover=False, braking=False, closing=False) == 0
     for _ in range(TIMES["track_ms"]):
