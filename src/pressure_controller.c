@@ -859,6 +859,56 @@ void HYD_PressureController_ConfigureNotch(HYD_PressureControllerState* state,
     HYD_NotchFilter_Reset(&state->notch, initialPressure);
 }
 
+HYD_REAL HYD_PressureController_PrepareFlowStep(
+    HYD_PressureControllerState* state, HYD_REAL target, HYD_REAL rawCap,
+    HYD_REAL hardCap, HYD_REAL lastApplied, HYD_REAL gain, HYD_BOOL eligible)
+{
+    HYD_PressureFlowStepState* step = &state->flowStep;
+    HYD_BOOL dropping = (step->active || step->reconnect) && target < step->target;
+
+    /* Even a drop below the high-pressure gate needs one no-growth scan. */
+    if ((!eligible && !dropping) || !(gain > 0.0f) || !isfinite(gain)) {
+        if (step->valid) memset(step, 0, sizeof(*step));
+        return hardCap;
+    }
+    if (!step->valid || target != step->target) {
+        memset(step, 0, sizeof(*step));
+        step->valid = eligible;
+        step->target = target;
+        step->admitted = hardCap;
+        if (dropping) {
+            /* A lower target must requalify for push from the new reference. */
+            HYD_StopPush(state);
+            step->capReduced = step->reconnect = true;
+        }
+    } else {
+        step->sawPush |= state->pushActive;
+        step->capReduced = (step->active || step->reconnect) && hardCap < step->hardCap;
+        if (step->sawPush && !step->settled && rawCap > step->rawCap && hardCap > step->hardCap) {
+            if (!step->rising) {
+                step->admitted = HYD_ClampReal(step->preRequest, 0.0f, step->hardCap);
+            }
+            step->active = step->rising = true;
+        }
+        if (step->capReduced) {
+            if (step->admitted > hardCap) step->admitted = hardCap;
+            step->trackLeft = 0U;
+            step->gap = 0.0f;
+        } else if (step->rising) {
+            if (!state->reliefActive) {
+                step->admitted += (HYD_REAL)HYD_CLAMP_RISE_RPM_S * HYD_PUSH_DT / gain;
+                if (step->admitted > hardCap) step->admitted = hardCap;
+            }
+        } else {
+            step->admitted = hardCap;
+        }
+    }
+    step->rawCap = rawCap;
+    step->hardCap = hardCap;
+    step->lastApplied = lastApplied > 0.0f ? lastApplied : 0.0f;
+    return step->admitted;
+}
+
 void HYD_PressureController_UpdatePush(HYD_PressureControllerState* state,
                                        const HYD_PressurePushInput* input,
                                        HYD_PressurePushOutput* output)

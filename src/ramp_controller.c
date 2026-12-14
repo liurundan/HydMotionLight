@@ -108,6 +108,15 @@ void HYD_RampController_ExecuteProfiledWithDt(HYD_RampController* controller,
                                               const HYD_RampProfileLimits* limits,
                                               HYD_TIME deltaTime,
                                               HYD_RampControllerOutput* output) {
+    HYD_RampController_ExecuteProfiledCappedWithDt(controller, input, limits, deltaTime, 0.0f, output);
+}
+
+void HYD_RampController_ExecuteProfiledCappedWithDt(HYD_RampController* controller,
+                                                    const HYD_RampControllerInput* input,
+                                                    const HYD_RampProfileLimits* limits,
+                                                    HYD_TIME deltaTime,
+                                                    HYD_REAL liveRiseRate,
+                                                    HYD_RampControllerOutput* output) {
     HYD_REAL remaining;
     HYD_REAL direction;
     HYD_REAL slopeTarget;
@@ -134,6 +143,10 @@ void HYD_RampController_ExecuteProfiledWithDt(HYD_RampController* controller,
         brakingSlope = sqrt(2.0 * controller->profileDecel * fabs(remaining));
         slopeTarget = direction * ((brakingSlope < controller->profileRateLimit)
             ? brakingSlope : controller->profileRateLimit);
+
+        if (liveRiseRate > 0.0f && slopeTarget > liveRiseRate) {
+            slopeTarget = liveRiseRate;
+        }
 
         /* Reversal: stop the reference first, never coast past the old
          * target while turning around. */

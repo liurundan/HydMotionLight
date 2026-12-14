@@ -2651,6 +2651,18 @@ static HYD_BOOL HYD_ResolvePressureProfileLimits(const HYD_MotionControlFB* fb,
     return true;
 }
 
+/* FB_HydAxis.SetToggleMechanism selects these exact constants for 105.
+ * The mechanism type alone also includes other machines and custom geometry. */
+static HYD_BOOL HYD_IsClamp105Geometry(const HYD_MotionControlFB* fb) {
+    const HYD_ToggleGeometryConfig* g;
+    if (fb->mechanismType != HYD_MECHANISM_FIVE_POINT_TOGGLE) return false;
+    g = HYD_ToggleMechanismPool_GetRaw(fb->mechanismSlot);
+    return g != NULL && g->lr == 260 && g->lf == 323 && g->lpf == 190 &&
+           g->lpk == 100 && g->ld == 125 && g->hf == 200 && g->hm == 170 &&
+           g->dc == 580 && g->sm == 450 && g->xHandoff == 0 &&
+           g->sigmaK == -1 && g->signB == -1 && g->tauS == -1 && g->sigmaC == -1;
+}
+
 /* Pressure push/handover decision for this scan (spec 2026-12-05 §4.1),
  * taken before the reference step. Non-pressure segments never push. */
 static void HYD_ResolvePressurePush(HYD_MotionControlFB* fb,
@@ -2751,6 +2763,21 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
         rampInput.rampRate = segment->pressureRampRate;
         rampInput.currentTime = controllerTime;
         profiled = HYD_ResolvePressureProfileLimits(fb, segment, pressureOutputMax, &profileLimits);
+        if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP) {
+            HYD_BOOL eligible = profiled && segment->pressureController == HYD_PRESSURE_CONTROLLER_PI &&
+                segment->endCondition == HYD_END_MANUAL && segment->direction == HYD_DIRECTION_HOLD &&
+                fb->_activeSegmentSource == HYD_SEGMENT_SOURCE_DIRECT &&
+                fb->_directOwnerKind == HYD_DIRECT_CMD_PRESSURE_HANDLE && fb->_directOwnerTicket != 0U &&
+                fb->_params.pressurePushMinBar > 0.0f &&
+                segment->targetPressure >= fb->_params.pressurePushMinBar && HYD_IsClamp105Geometry(fb);
+
+            memset(&pressureInput, 0, sizeof(pressureInput));
+            HYD_MotionControlFB_GetEffectivePumpConfig(fb, &pressureInput.flowToPumpSpeedGain,
+                                                       &pressureInput.pumpSpeedLimit);
+            pressureInput.outputMax = HYD_PressureController_PrepareFlowStep(
+                &fb->_pressureController, segment->targetPressure, segment->maxFlow, pressureOutputMax,
+                fb->_lastCommandedFlow, pressureInput.flowToPumpSpeedGain, eligible);
+        }
         HYD_ResolvePressurePush(fb, segment, profiled, &push);
         if (profiled && push.action == HYD_PRESSURE_PUSH_ACTIVE) {
             /* Push: the reference sits on the measured pressure. */
@@ -2766,8 +2793,14 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
                                                     push.seedRate,
                                                     HYD_THRESH_PRESSURE_PUSH_BRAKE_DECEL);
             }
-            HYD_RampController_ExecuteProfiledWithDt(&fb->_rampController, &rampInput,
-                                                     &profileLimits, rampDt, rampOutput);
+            HYD_REAL liveRiseRate = 0.0f;
+            HYD_RampProfileLimits liveLimits;
+            if (fb->_pressureController.flowStep.active && pressureInput.outputMax < pressureOutputMax &&
+                HYD_ResolvePressureProfileLimits(fb, segment, pressureInput.outputMax, &liveLimits)) {
+                liveRiseRate = liveLimits.riseRate;
+            }
+            HYD_RampController_ExecuteProfiledCappedWithDt(&fb->_rampController, &rampInput,
+                &profileLimits, rampDt, liveRiseRate, rampOutput);
         } else if (HYD_UseSimulationFixedStep(fb)) {
             HYD_RampController_ExecuteWithDt(&fb->_rampController, &rampInput, deltaTime, rampOutput);
         } else {
@@ -2781,8 +2814,6 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
     if (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP) {
         HYD_REAL pumpFlowLimit;
 
-        memset(&pressureInput, 0, sizeof(pressureInput));
-        pressureInput.outputMax = pressureOutputMax;
         pumpFlowLimit = HYD_GetPumpFlowLimit(fb);
         pressureInput.targetPressure = rampOutput->rampedPressure;
         pressureInput.measuredPressure = fb->AXIS_REF.pressure;
@@ -2790,8 +2821,6 @@ static HYD_BOOL HYD_ExecuteActiveSegmentControl(HYD_MotionControlFB* fb,
          * complete configured pump capability; the controller will set this
          * to zero when reverse relief is not currently allowed. */
         pressureInput.outputMin = HYD_GetPressureReliefFlow(fb);
-        HYD_MotionControlFB_GetEffectivePumpConfig(fb, &pressureInput.flowToPumpSpeedGain,
-                                                   &pressureInput.pumpSpeedLimit);
         /* Feedforward is a nominal holding flow: the leak at the reference
          * with ksys (parameter 34), otherwise an empirical share of the
          * segment flow. It must not bypass the active process/pump cap. */
@@ -3560,6 +3589,37 @@ static void HYD_UpdateStopCompletion(HYD_MotionControlFB* fb,
     }
 }
 
+/* Never feed the derated command back into the pre-protection ramp.
+ * Keep the final rise guard through the last ramp scan and any catch-up. */
+static void HYD_LimitClampFlowStep(HYD_MotionControlFB* fb, HYD_REAL gain,
+                                    HYD_BOOL derated, HYD_PumpConverterOutput* pump) {
+    HYD_PressureFlowStepState* step = &fb->_pressureController.flowStep;
+    HYD_BOOL relief = fb->_pressureController.reliefActive;
+    if (!step->active && !step->reconnect) return;
+
+    if (step->wasLimited && !derated) step->reconnect = true;
+    step->wasLimited = derated;
+    if (relief) step->reconnect = true;
+    if (pump->commandFlow > 0.0f &&
+        (step->capReduced || step->rising || step->recovering || step->reconnect)) {
+        HYD_REAL rate = HYD_CLAMP_RISE_RPM_S;
+        if (step->recovering) {
+            rate = (step->rising || step->reconnect)
+                ? HYD_MotionUtils_MinReal(rate, HYD_CLAMP_RECOVERY_RPM_S) : HYD_CLAMP_RECOVERY_RPM_S;
+        }
+        HYD_REAL delta = step->capReduced ? 0.0f : rate * HYD_DEFAULT_RBF_PID_SAMPLING_PERIOD / gain;
+        HYD_REAL limit = HYD_MotionUtils_MinReal(step->admitted, step->lastApplied + delta);
+        step->reconnect = relief || pump->commandFlow > limit;
+        if (pump->commandFlow > limit) {
+            pump->commandFlow = limit;
+            pump->pumpSpeed = limit * gain;
+            fb->STATE.limitFlags |= HYD_LIMIT_FLAG_FLOW;
+        }
+    }
+    if (step->admitted >= step->hardCap) step->rising = false;
+    if (!step->valid) memset(step, 0, sizeof(*step));  /* low-target exit */
+}
+
 static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
     HYD_DiagnosticCode code = HYD_DIAG_CODE_NONE;
     const HYD_MotionSegment* segment;
@@ -3683,6 +3743,9 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
         }
     }
 
+    if (fb->_pressureController.flowStep.valid) {
+        fb->_pressureController.flowStep.preRequest = pumpOutput.commandFlow;
+    }
     limiterInput.requestedFlow = pumpOutput.commandFlow;
     limiterInput.requestedPumpSpeed = pumpOutput.pumpSpeed;
     limiterInput.minimumFlow = (segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP)
@@ -3806,6 +3869,9 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
         }
     }
 
+    if (!fb->_isStopping && segment->mode == HYD_MODE_PRESSURE_CLOSED_LOOP) {
+        HYD_LimitClampFlowStep(fb, limiterInput.flowToPumpSpeedGain, limiterOutput.derated, &pumpOutput);
+    }
     plannerOutput.targetFlow = pumpOutput.commandFlow;
     executionReference.flowReference = pumpOutput.commandFlow;
     /* 对外限压标志：实际压力已到限压值（spec 2026-12-10 §4.6）；参数 46 = 0 时等同 pressureLimitActive */

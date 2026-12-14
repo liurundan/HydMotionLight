@@ -47,6 +47,13 @@ void HYD_RampController_ExecuteProfiledWithDt(HYD_RampController* controller,
                                               const HYD_RampProfileLimits* limits,
                                               HYD_TIME deltaTime,
                                               HYD_RampControllerOutput* output);
+/* A positive liveRiseRate constrains only this scan, without re-latching. */
+void HYD_RampController_ExecuteProfiledCappedWithDt(HYD_RampController* controller,
+                                                    const HYD_RampControllerInput* input,
+                                                    const HYD_RampProfileLimits* limits,
+                                                    HYD_TIME deltaTime,
+                                                    HYD_REAL liveRiseRate,
+                                                    HYD_RampControllerOutput* output);
 /* Pressure push (spec 2026-12-05 §4.1): latch the target as
  * ExecuteProfiledWithDt does, then place the reference on pressure with
  * slope rate. Does not step the reference; the bounds are not raised. */

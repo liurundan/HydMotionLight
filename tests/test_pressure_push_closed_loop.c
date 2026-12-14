@@ -22,6 +22,7 @@
 
 #include "debug_values.h"
 #include "motion_control.h"
+#include "fixtures/toggle_105.h"
 
 #define DT 0.001
 #define SUB 4
@@ -141,6 +142,15 @@ static void live_target(HYD_MotionControlFB* fb, double target) {
     assert(HYD_MotionControlFB_ApplyLiveUpdate(fb, &request));
 }
 
+static void live_cap(HYD_MotionControlFB *fb, HYD_REAL rpm) {
+    HYD_LiveUpdateRequest req = {0};
+    req.flags = HYD_LIVE_UPDATE_MAX_FLOW;
+    req.ownerKind = fb->_directOwnerKind;
+    req.ownerTicket = fb->_directOwnerTicket;
+    req.maxFlow = rpm / (HYD_REAL)GAIN;
+    assert(HYD_MotionControlFB_ApplyLiveUpdate(fb, &req));
+}
+
 static double scan(TogglePlant* plant, HYD_MotionControlFB* fb) {
     double command;
     ++plant->step;
@@ -151,6 +161,186 @@ static double scan(TogglePlant* plant, HYD_MotionControlFB* fb) {
     command = fb->PUMP_SPEED;
     plant_advance(plant, command);
     return command;
+}
+
+static void start_push(HYD_MotionControlFB *fb, HYD_MotionDirection direction) {
+    HYD_MotionSegment segment = make_handle_segment(120.0);
+    configure_fb(fb, 60.0f);
+    bind_105(fb);
+    segment.maxFlow = 510.0f / (HYD_REAL)GAIN;
+    segment.direction = direction;
+    fb->AXIS_REF.pressure = 80.0f;
+    assert(HYD_MotionControlFB_LoadDirectSegment(fb, &segment));
+    assert(HYD_MotionControlFB_StartSegment(fb, 0U, 0.0f));
+}
+
+static HYD_REAL tick(HYD_MotionControlFB *fb) {
+    fb->AXIS_REF.timestamp += 0.001f;
+    HYD_MotionControlFB_Cycle(fb);
+    assert(!fb->STATE.faultActive);
+    return fb->PUMP_SPEED;
+}
+
+static void test_live_cap_during_push(void) {
+    HYD_MotionControlFB fb;
+    start_push(&fb, HYD_DIRECTION_HOLD);
+    assert(fabs(tick(&fb) - 510.0f) < 0.01f);
+    assert(fb._pressureController.pushActive);
+    HYD_LiveUpdateRequest wrong = {0};
+    wrong.flags = HYD_LIVE_UPDATE_MAX_FLOW;
+    wrong.ownerKind = fb._directOwnerKind;
+    wrong.ownerTicket = fb._directOwnerTicket + 1U;
+    wrong.maxFlow = (HYD_REAL)FLOW_CAP;
+    assert(!HYD_MotionControlFB_ApplyLiveUpdate(&fb, &wrong));
+    live_cap(&fb, 680.0f);
+    live_cap(&fb, 510.0f);
+    assert(fabs(tick(&fb) - 510.0f) < 0.01f);
+    assert(!fb._pressureController.flowStep.active);
+    live_cap(&fb, 680.0f);
+    HYD_REAL rpm = tick(&fb);
+    printf("105 pressure push 510 -> %.3f rpm\n", rpm);
+    assert(rpm > 510.0f && rpm <= 566.68f);
+    assert(fb._pressureController.flowStep.active);
+    live_cap(&fb, 680.0f);
+    assert(fabs(tick(&fb) - 623.333f) < 0.01f);
+    assert(fabs(tick(&fb) - 680.0f) < 0.01f);
+    assert(!fb._pressureController.flowStep.rising);
+    live_cap(&fb, 510.0f);
+    assert(fabs(tick(&fb) - 510.0f) < 0.01f);
+    live_cap(&fb, 680.0f);
+    rpm = tick(&fb);
+    live_target(&fb, 110.0);
+    HYD_REAL exitRpm = tick(&fb);
+    assert(exitRpm <= rpm + 0.01f);
+    assert(!fb._pressureController.flowStep.active);
+    assert(tick(&fb) <= exitRpm + 56.68f);
+    HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
+}
+
+static void test_live_cap_closed_loop(int edge) {
+    HYD_MotionControlFB fb;
+    TogglePlant plant;
+    HYD_MotionSegment segment = make_handle_segment(15.0);
+    plant_reset(&plant, 2.0, 2.0);
+    configure_fb(&fb, 60.0f);
+    bind_105(&fb);
+    segment.maxFlow = 510.0f / (HYD_REAL)GAIN;
+    fb.AXIS_REF.pressure = (HYD_REAL)plant.measured;
+    assert(HYD_MotionControlFB_LoadDirectSegment(&fb, &segment));
+    assert(HYD_MotionControlFB_StartSegment(&fb, 0U, 0.0f));
+    for (int k = 0; k < LP_SCANS; ++k) scan(&plant, &fb);
+    live_target(&fb, 120.0);
+    for (int k = 0; k < edge; ++k) scan(&plant, &fb);
+    double previous = fb.PUMP_SPEED;
+    live_cap(&fb, 680.0f);
+    double rpm = scan(&plant, &fb);
+    printf("105 pressure step +%d ms %.3f -> %.3f rpm\n", edge, previous, rpm);
+    assert(rpm <= fmax(0.0, previous) + 56.68);
+    assert(fb._pressureController.flowStep.active);
+    HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
+}
+
+static void test_low_target_exit_cannot_increase_flow(void) {
+    HYD_MotionControlFB fb;
+    start_push(&fb, HYD_DIRECTION_HOLD);
+    tick(&fb);
+    live_cap(&fb, 680.0f);
+    tick(&fb);
+    assert(fb._pressureController.flowStep.active);
+    /* Lower the target just after a downstream interruption. */
+    fb._lastCommandedFlow = fb.PUMP_SPEED = 0.0f;
+    live_target(&fb, 50.0);
+    assert(tick(&fb) <= 0.0f);
+    assert(!fb._pressureController.flowStep.valid && !fb._pressureController.flowStep.reconnect);
+    HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
+}
+
+static void test_cap_reduction_preserves_partial_rise(void) {
+    HYD_PressureControllerState state;
+    HYD_PressureController_ClearState(&state);
+    HYD_PressureFlowStepState *step = &state.flowStep;
+    step->valid = step->active = step->rising = true;
+    step->target = 120.0f;
+    step->rawCap = step->hardCap = 680.0f;
+    step->admitted = 520.0f;
+    assert(HYD_PressureController_PrepareFlowStep(&state, 120, 600, 600, 520, 1, true) == 520);
+    assert(step->capReduced && step->rising);
+    assert(HYD_PressureController_PrepareFlowStep(&state, 120, 600, 600, 520, 1, true) > 520);
+    HYD_PressureController_ClearState(&state);
+    HYD_PressureController_PrepareFlowStep(&state, 120, 510, 510, 0, 1, true);
+    state.pushActive = true;
+    HYD_PressureController_PrepareFlowStep(&state, 120, 680, 510, 510, 1, true);
+    state.pushActive = false;
+    HYD_PressureController_PrepareFlowStep(&state, 120, 680, 680, 510, 1, true);
+    assert(step->sawPush && !step->active);
+    step->preRequest = 200.0f;
+    assert(HYD_PressureController_PrepareFlowStep(&state, 120, 700, 700, 100, 1, true) < 257);
+    assert(step->active && step->admitted > 256);
+}
+
+static void test_derate_release(int recovering) {
+    HYD_MotionControlFB fb;
+    start_push(&fb, HYD_DIRECTION_HOLD);
+    tick(&fb);
+    live_cap(&fb, 680.0f);
+    if (recovering) {
+        for (int i = 0; i < 4; ++i) tick(&fb);
+        fb._pressureController.flowStep.recovering = true;
+    }
+    /* Inject a real diagnostic after the control calculation. */
+    fb._pressureCeilingCriteria.enableStartupSuppress = false;
+    fb._pressureCeilingCriteria.enableSwitchSuppress = false;
+    fb._pressureCeilingCriteria.debounceTime = 0.0f;
+    fb._activeSegment.pressureCeiling = 75.0f;
+    for (int i = 0; i < 100; ++i) {
+        HYD_REAL rpm = tick(&fb);
+        assert(fb.STATE.limitFlags & HYD_LIMIT_FLAG_DERATE);
+        assert(fabs(rpm - 0.5 * fb._pressureController.flowStep.preRequest * GAIN) < 0.01);
+    }
+    assert(fabs(fb.PUMP_SPEED - 340) < 0.01);
+    fb._activeSegment.pressureCeiling = MAX_PRESSURE;
+    fb._pressureController.flowStep.recovering = false;
+    for (int i = 0; i < 7; ++i) {
+        HYD_REAL last = fb.PUMP_SPEED;
+        assert(tick(&fb) <= last + 56.68f);
+    }
+    assert(fabs(fb.PUMP_SPEED - 680) < 0.01);
+    HYD_ToggleMechanismPool_Release(fb.mechanismSlot);
+}
+
+static void test_non_clamp_or_directional_pressure(void) {
+    const HYD_MotionDirection directions[] = {HYD_DIRECTION_EXTEND, HYD_DIRECTION_RETRACT,
+        HYD_DIRECTION_HOLD, HYD_DIRECTION_HOLD, HYD_DIRECTION_HOLD};
+    for (int i = 0; i < 5; ++i) {
+        HYD_MotionControlFB fb;
+        start_push(&fb, directions[i]);
+        HYD_UINT8 slot = fb.mechanismSlot;
+        if (i == 2) {
+            HYD_ToggleGeometryConfig raw = HYD_ToggleKinematics_DefaultConfig();
+            HYD_TogglePreparedConfig prepared;
+            HYD_ToggleError error;
+            assert(HYD_ToggleKinematics_ValidateBlocking(&raw, &prepared, &error));
+            assert(HYD_ToggleMechanismPool_Commit(slot, &prepared, false));
+        } else if (i == 3) {
+            fb.mechanismSlot = HYD_TOGGLE_SLOT_NONE;
+        } else if (i == 4) {
+            fb.mechanismType = HYD_MECHANISM_DIRECT;
+        }
+        fb.cylinderConfig.strokeMm = 100.0f;
+        fb.cylinderConfig.softLimitBandMm = 10.0f;
+        fb.AXIS_REF.position = 50.0f;
+        assert(fabs(tick(&fb) - 510.0f) < 0.01f);
+        live_cap(&fb, 680.0f);
+        assert(fabs(tick(&fb) - 680.0f) < 0.01f);
+        assert(!fb._pressureController.flowStep.active);
+        if (i < 2) {
+            fb.AXIS_REF.position = i == 0 ? 95.0f : 5.0f;
+            assert(fabs(tick(&fb) - 340.0f) < 0.01f);
+            assert(fb.STATE.limitFlags & HYD_LIMIT_FLAG_SOFT);
+            assert(fb.STATE.references.pressureReference == 120.0f);
+        }
+        HYD_ToggleMechanismPool_Release(slot);
+    }
 }
 
 static void run_case(double kq, HYD_REAL pushMinBar, PushMetrics* m) {
@@ -261,6 +451,14 @@ static void test_end_pressure_waits_for_target_while_pushing(void) {
 
 int main(void) {
     printf("Pressure push closed-loop tests (spec 2026-12-05)\n");
+    test_live_cap_during_push();
+    test_live_cap_closed_loop(229);
+    test_live_cap_closed_loop(331);
+    test_low_target_exit_cannot_increase_flow();
+    test_cap_reduction_preserves_partial_rise();
+    test_derate_release(0);
+    test_derate_release(1);
+    test_non_clamp_or_directional_pressure();
     test_without_push_reproduces_slow_rise();
     test_push_meets_targets_across_kq();
     test_end_pressure_waits_for_target_while_pushing();

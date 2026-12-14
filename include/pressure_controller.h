@@ -38,6 +38,17 @@ typedef struct {
     HYD_REAL drivenVelocity;        /* mm/s, filtered position rate along the drive direction */
 } HYD_PressureControllerInput;
 
+/* One pressure target on one axis. preRequest is before output protection,
+ * lastApplied is the previous final command. Both are in L/min. */
+typedef struct {
+    HYD_REAL target, rawCap, hardCap, admitted, lastApplied, preRequest;
+    HYD_REAL gap, lastIntegral;
+    HYD_UINT16 stableScans, recoveryScans, trackLeft;
+    HYD_UINT8 recoveries;
+    HYD_BOOL valid, sawPush, active, rising, recovering, settled, exhausted;
+    HYD_BOOL capReduced, reverseMotion, reached, wasLimited, reconnect;
+} HYD_PressureFlowStepState;
+
 typedef struct {
     HYD_BOOL initialized;
     HYD_BOOL trackingRequested;
@@ -64,6 +75,7 @@ typedef struct {
     HYD_REAL pushRate;         /* bar/s, push-only filtered dP/dt (HYD_THRESH_PRESSURE_PUSH_RATE_ALPHA) */
     HYD_REAL motionShare;      /* motion flow feed share s in [0, 1] (HYD_THRESH_PRESSURE_MOTION_*) */
     HYD_NotchFilter notch;     /* PI error feedback notch, parameter 43 (spec 2026-12-05 §4.2) */
+    HYD_PressureFlowStepState flowStep;
 } HYD_PressureControllerState;
 
 typedef struct {
@@ -145,6 +157,10 @@ HYD_BOOL HYD_PressureController_ResolveRateLimits(HYD_REAL kqBarPerSecRpm,
                                                   HYD_REAL reliefFlow,
                                                   HYD_REAL* riseRate,
                                                   HYD_REAL* fallRate);
+/* Once per pressure scan, before UpdatePush. Returns the admitted flow cap. */
+HYD_REAL HYD_PressureController_PrepareFlowStep(
+    HYD_PressureControllerState* state, HYD_REAL target, HYD_REAL rawCap,
+    HYD_REAL hardCap, HYD_REAL lastApplied, HYD_REAL gain, HYD_BOOL eligible);
 /* Pressure push/handover decision (spec 2026-12-05 §4.1), called once per scan
  * before the reference step. Updates the push-only dP/dt from the last
  * scan's pressure. ACTIVE: put the reference on seedPressure with slope

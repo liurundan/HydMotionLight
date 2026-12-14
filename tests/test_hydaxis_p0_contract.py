@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Contract checks for the time-based FB_HydAxis boundary."""
 from pathlib import Path
+import re
 import unittest
 
 SOURCE = (Path(__file__).resolve().parents[1] / "iec" / "FB_HydAxis.st").read_text(encoding="utf-8")
@@ -10,6 +11,15 @@ STRUCT_SOURCE = (Path(__file__).resolve().parents[1] / "iec" / "ST_HydAxisRef.st
 
 
 class HydAxisTimeContractTest(unittest.TestCase):
+    def test_105_clamp_geometry(self):
+        block = SOURCE.split("AND iType = 105 THEN", 1)[1].split("END_IF;", 1)[0]
+        values = dict(re.findall(r"\b(\w+)\s*:=\s*(-?\d+)\s*[,)]", block))
+        self.assertEqual({name: int(value) for name, value in values.items()}, {
+            "LR": 260, "LF": 323, "LPF": 190, "LPK": 100, "LD": 125,
+            "HF": 200, "HM": 170, "DC": 580, "SM": 450, "XHANDOFF": 0,
+            "SIGMA_K": -1, "SIGN_B": -1, "TAU_S": -1, "SIGMA_C": -1,
+        })
+
     def test_iec_passes_times_without_physical_slope_calculation(self):
         self.assertNotIn("CalcPresRampRate", SOURCE)
         self.assertNotIn("rPresLastCycle", SOURCE)

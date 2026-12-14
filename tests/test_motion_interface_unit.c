@@ -20,6 +20,7 @@
 #include "motion_control.h"
 #include "hyd_config.h"
 #include "recipe_validator.h"
+#include "fixtures/toggle_105.h"
 
 extern HYD_MotionControlFB* __MK_GetPublic_MotionControlFB(int index);
 
@@ -1910,6 +1911,47 @@ static void test_pressurehandle_accepts_continuousupdate_and_updates_active_targ
                 "Rejected pump capability should preserve both segment limits");
 }
 
+static void test_pressurehandle_105_live_cap(void) {
+    HYD_PRESSUREHANDLE ph = {0};
+    __HydMotion_framework_Init();
+    ensure_axes_allocated(1);
+    HYD_MotionControlFB *fb = __MK_GetPublic_MotionControlFB(0);
+    bind_105(fb);
+    fb->pumpConfig.displacementMlRev = 50.0f;
+    fb->pumpConfig.volumetricEfficiency = 0.95f;
+    fb->pumpConfig.maxSpeedRpm = 1700.0f;
+    fb->_params.pressureControllerType = HYD_PRESSURE_CONTROLLER_PI;
+    fb->_params.pressurePushMinBar = 60.0f;
+    fb->_params.kqBarPerSecRpm = 2.0f;
+    fb->_params.ksysBarPerRpm = 3.8f;
+    fb->AXIS_REF.pressure = 15.0f;
+    IEC_VAL(ph.EN) = IEC_VAL(ph.EXECUTE) = IEC_VAL(ph.CONTINUOUSUPDATE) = true;
+    IEC_VAL(ph.AXISID) = 0;
+    IEC_VAL(ph.PRESSURE) = 15.0f;
+    IEC_VAL(ph.PRESSURERAMPRATE) = 5.0f;
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 20.0f;
+    __mcl_cmd_PressureHandle(&ph);
+    __HydMotion_framework_Publish();
+    ph.EXECUTE0.value = true;
+    IEC_VAL(ph.PRESSURE) = 120.0f;
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 40.0f;
+    __mcl_cmd_PressureHandle(&ph);
+    fb->AXIS_REF.timestamp += 0.001f;
+    __HydMotion_framework_Publish();
+    ASSERT_TRUE(fabs(fb->PUMP_SPEED - 680.0f) < 0.01f, "Initial pressure step keeps 40 percent");
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 30.0f;
+    __mcl_cmd_PressureHandle(&ph);
+    fb->AXIS_REF.timestamp += 0.001f;
+    __HydMotion_framework_Publish();
+    ASSERT_TRUE(fabs(fb->PUMP_SPEED - 510.0f) < 0.01f, "Downshift immediately admits 30 percent");
+    IEC_VAL(ph.FLOWLIMITPERCENT) = 40.0f;
+    __mcl_cmd_PressureHandle(&ph);
+    fb->AXIS_REF.timestamp += 0.001f;
+    __HydMotion_framework_Publish();
+    ASSERT_TRUE(!IEC_VAL(ph.ERROR) && fb->PUMP_SPEED > 510.0f && fb->PUMP_SPEED <= 566.68f,
+                "Continuous pressure update slews the 30 to 40 percent step");
+}
+
 static void test_pressurehandle_latches_controller_until_next_execute(void) {
     HYD_PRESSUREHANDLE ph;
     HYD_MotionControlFB* fb;
@@ -3652,6 +3694,7 @@ int main(void) {
     test_stop_pressurehandle_completes_without_timeout();
     test_pressurehandle_does_not_move_non_simulation_feedback();
     test_pressurehandle_accepts_continuousupdate_and_updates_active_target();
+    test_pressurehandle_105_live_cap();
     test_pressurehandle_latches_controller_until_next_execute();
     test_pressurehandle_en_false_clears_outputs();
     test_pressurehandle_rejects_invalid_axis_index();

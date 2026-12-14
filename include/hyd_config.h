@@ -448,6 +448,26 @@ typedef HYD_REAL HYD_TIME;
 #define HYD_PRESSURE_MODE_MAX_FLOW_PERCENT 100.0f
 #endif
 
+/* 105 clamp, pressure cap raised within one target. Rates are in rpm/s. */
+#ifndef HYD_CLAMP_RISE_RPM_S
+#define HYD_CLAMP_RISE_RPM_S 56666.667f
+#endif
+#ifndef HYD_CLAMP_RECOVERY_RPM_S
+#define HYD_CLAMP_RECOVERY_RPM_S HYD_CLAMP_RISE_RPM_S
+#endif
+#ifndef HYD_CLAMP_TRACK_SCANS
+#define HYD_CLAMP_TRACK_SCANS 12U
+#endif
+#ifndef HYD_CLAMP_STABLE_SCANS
+#define HYD_CLAMP_STABLE_SCANS 50U
+#endif
+#ifndef HYD_CLAMP_MAX_RECOVERIES
+#define HYD_CLAMP_MAX_RECOVERIES 8U
+#endif
+#ifndef HYD_CLAMP_RECOVERY_SCANS
+#define HYD_CLAMP_RECOVERY_SCANS 750U
+#endif
+
 /* 压力段名义保压前馈（src/motion_control.c；docs/data_deg/bug3/105_PI低压模保提速方案.md §4）。
  * 配置了 ksys（参数 34）时前馈取参考压力下的泄漏流量 r/(ksys·G)；未辨识 ksys 的轴
  * 沿用 2026-09 上机经验值：段流量（截到本段流量上限）的该比例。单位：无量纲。 */

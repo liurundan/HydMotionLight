@@ -4,7 +4,7 @@
 #include "motion_control.h"
 #include "toggle_mechanism_pool.h"
 
-#define HYD_BASELINE_MOTION_FB_BYTES 3536U /* host ABI without toggle telemetry; +104 for the 2-DOF pressure loop (2026-11-23); +8 pressure-limit PI params 40/41 (2026-11-26); +8 params 43/44 (2026-12-05); +32 push state + notch (2026-12-05); +16 pressure motion flow feed, parameter 45 (2026-12-06); +8 params 46/47 (2026-12-10); +80: 限压制动点交接状态（spec 2026-12-10） */
+#define HYD_BASELINE_MOTION_FB_BYTES 3592U /* +56 105 clamp flow step (2026-12-14); host ABI without toggle telemetry; +104 for the 2-DOF pressure loop (2026-11-23); +8 pressure-limit PI params 40/41 (2026-11-26); +8 params 43/44 (2026-12-05); +32 push state + notch (2026-12-05); +16 pressure motion flow feed, parameter 45 (2026-12-06); +8 params 46/47 (2026-12-10); +80: 限压制动点交接状态（spec 2026-12-10） */
 
 static HYD_TogglePreparedConfig validated_default(void)
 {
@@ -174,7 +174,7 @@ static void test_resource_budget(void)
     assert(validation_bytes <= 160U);
     assert(motion_fb_bytes <= HYD_BASELINE_MOTION_FB_BYTES +
 #if HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY
-           56U
+           64U  /* 48 + four flow diagnostics */
 #else
            48U
 #endif
