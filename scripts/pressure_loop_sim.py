@@ -24,6 +24,7 @@ Subcommands (doc section in brackets):
     vp                  pressure-triggered V/P handover to the hold PI (§11 I5/I6)
     resonance           fit the resonance pole to measured closed-loop ringing (clamp doc §3.4)
     calibrate DATA_DIR  fit the forward Kq table and the stick-slip to old-parameter steps (clamp doc §5)
+    toggle-step CSV     compare 105 clamp flow-step variants (offline only)
     stall               1210 loaded inject stall into the velocity-segment limit, braking-point
                         handover; --validate / --replay / --no-motion-ff (spec 2026-12-10 §3, §4.5, §5).
                         Own plant (--load-plant, default scripts/plants/inject-load-1210.json),
@@ -60,6 +61,7 @@ import json
 import math
 import os
 import sys
+from itertools import product
 
 import numpy as np
 
@@ -284,16 +286,18 @@ class HoldController:
         self.zstate = 0          # 0 idle, 1 releasing, 2 done
         self.dump_scale = 0.0
         self.seed_fall = False
+        self.flow_step = None  # Only set during the offline toggle-step experiment.
 
     def kq_at(self, p):
         if self.kq_model:
             return self.kq * max(p * p / (p * p + self.kq_pq ** 2), self.kq_floor)
         return self.kq
 
-    def bounds(self, kqv, tgt):
+    def bounds(self, kqv, tgt, cap=None):
+        cap = self.omax if cap is None else cap
         hold = tgt / (self.ksys * self.g) if tgt > 0 else 0.0
-        mn = 0.1 * self.omax
-        return (self.eta * kqv * self.g * max(self.omax - hold, mn),
+        mn = 0.1 * cap
+        return (self.eta * kqv * self.g * max(cap - hold, mn),
                 self.eta * kqv * self.g * max(abs(self.relief) + hold, mn))
 
     def step(self, tgt, pm):
@@ -348,6 +352,9 @@ class HoldController:
         rem = tgt - self.ref
         direction = 1.0 if rem >= 0 else -1.0
         slope_target = direction * min(math.sqrt(2 * self.dec * abs(rem)), lim)
+        flow = self.flow_step
+        if flow and flow.admit < self.omax and slope_target > 0:
+            slope_target = min(slope_target, self.bounds(self.kq, tgt, flow.admit)[0])
         if slope_target * self.rate < 0:
             self.rate = 0.0
         if abs(slope_target) > abs(self.rate):
@@ -381,8 +388,17 @@ class HoldController:
         e = r - pf
         pt = self.kp * e
         cand = max(-self.ilim, min(self.ilim, self.I + self.ki * e * DT))
+        upper = self.omax
+        if flow:
+            upper = flow.admit
+            if self.relief_on:
+                flow.left = 0
+            else:
+                braking = tgt - pm <= self.brake_distance(max(self.v, 0.0))
+                closing = flow.closing and self.v <= 0 and pm < self.ref and flow.last > 0
+                pt += flow.track(ff + pt + self.I, flow.handover, braking, closing)
         u = ff + pt + cand
-        accept = (omin <= u <= self.omax) or (u > self.omax and e < 0) or (u < omin and e > 0)
+        accept = (omin <= u <= upper) or (u > upper and e < 0) or (u < omin and e > 0)
         if self.freeze_moving and (self.rate != 0.0 or any(abs(x - self.ref) > 1e-6 for x in self.dl)):
             if self.unwind and accept and abs(cand) < abs(self.I):
                 cand = 0.0 if cand * self.I < 0 else cand
@@ -390,7 +406,7 @@ class HoldController:
                 accept = False
         if accept:
             self.I = cand
-        u = max(omin, min(self.omax, ff + pt + self.I))
+        u = max(omin, min(upper, ff + pt + self.I))
         if u < 0 and (not self.relief_on or clamp_rev):
             u = 0.0
         return u * g
@@ -1045,15 +1061,20 @@ class PushController(HoldController):
             return super().step(tgt, pm)
         v = max(self.v, 0.0)
         room = tgt - pm
+        flow = self.flow_step
         if not self.pushing:
             lagging = self.ref - pm > PUSH_LAG and self.v < PUSH_STALL
             self.lag = min(self.lag + 1, 255) if lagging else 0
             raised = self.latched is None or tgt > self.latched
             if not ((raised or self.lag >= PUSH_DWELL) and room > self.brake_distance(v)):
                 return super().step(tgt, pm)
+            if flow and not flow.begin_recovery():
+                return super().step(tgt, pm)
             self.pushing, self.lag = True, 0
             self.pushes += 1
-        elif room <= self.brake_distance(v):
+        elif room <= self.brake_distance(v) or (flow and flow.recovering and flow.used >= flow.budget):
+            if flow:
+                flow.handover = True
             # Handover: reference led by Td, delay line along the slope, then one normal scan.
             self.pushing, self.lag = False, 0
             self.ref = min(pm + v * self.nd * DT, tgt)
@@ -1068,6 +1089,11 @@ class PushController(HoldController):
         if self.notch:
             self.notch(pm)
         self.ref, self.rate, self.dl, self.prev_ref = pm, v, None, pm
+        if flow:
+            if flow.recovering:
+                flow.used += 1
+                return min(flow.admit, max(0, flow.pre) + flow.rec_step) * self.g
+            return flow.admit * self.g
         return self.omax * self.g
 
 
@@ -1160,6 +1186,267 @@ def toggle_metrics(P, T):
     return dict(valley=200 + int(np.argmin(P[200:f])) if f > 220 else -1, t100=f, peak=float(P[f:].max()),
                 s2=int(out2[-1] + 1) if out2.size else 0, s1=int(out1[-1] + 1) if out1.size else 0,
                 low=float(P[f:].min()))
+
+
+class FlowStep:
+    """Offline transition state for one HP target. Flow is in L/min, speed in rpm."""
+
+    def __init__(self, variant, gain, *, rise_ms, track_ms, recovery_ms, max_recoveries,
+                 recovery_scans, stable_scans):
+        self.variant = variant
+        self.rise_step = 170.0 / rise_ms / gain
+        self.rec_step = 170.0 / recovery_ms / gain
+        self.window = track_ms
+        self.limit, self.budget, self.stable_scans = max_recoveries, recovery_scans, stable_scans
+        self.recoveries = self.used = self.stable = self.left = 0
+        self.active = self.recovering = self.rising = self.reconnect = False
+        self.reached = self.settled = self.saw_push = False
+        self.handover = self.reduced = False
+        self.closing = False  # No trusted displacement signal in the plant.
+        self.hard = self.admit = self.pre = self.last = self.gap = self.term = 0.0
+
+    def begin_recovery(self):
+        if self.settled:
+            return False
+        self.left = 0
+        if self.variant == "full":
+            if self.recoveries >= self.limit or self.used >= self.budget:
+                return False
+            self.recoveries += 1
+            self.recovering = True
+        return True
+
+    def track(self, base, handover, braking, closing):
+        if self.variant == "rise" or self.reconnect or self.pre != self.last or self.reduced:
+            self.left = 0
+            return 0.0
+        # A saturated PI cannot execute the portion beyond the cap. Carrying
+        # that excess as negative tracking would suppress a later valid request.
+        executable = min(max(0, base), self.admit)
+        headroom = min(max(0, self.pre), self.admit) - executable
+        if handover:
+            self.gap, self.left = headroom, self.window
+        if not self.left:
+            return 0.0
+        term = self.gap * self.left / self.window
+        self.left -= 1
+        if not self.left:
+            self.gap = 0.0
+        if term > 0:
+            term = min(term, max(0, headroom)) if closing and not braking else 0.0
+        self.term = max(-max(base, 0), term)
+        return self.term
+
+    def step(self, ctrl, tgt, pm):
+        # The trial has no downstream derating. Raw and hard cap move together.
+        hard = ctrl.omax
+        self.term = 0.0
+        self.handover = False
+        self.reduced = self.active and hard < self.hard
+        if hard > self.hard and self.saw_push and not self.settled:
+            if not self.rising:
+                self.admit = min(max(0, self.pre), self.hard)
+            self.active = self.rising = True
+        self.hard = hard
+        if self.reduced:
+            self.admit = min(self.admit, hard)
+            self.left = 0
+        elif self.rising and not ctrl.relief_on:
+            self.admit = min(self.admit + self.rise_step, hard)
+        elif not self.rising:
+            self.admit = hard
+        ctrl.flow_step = self if self.active else None
+        old_i, relief = ctrl.I, ctrl.relief_on
+        requested = ctrl.step(tgt, pm)
+        self.saw_push |= ctrl.pushing
+        self.reached |= pm >= tgt
+        if self.reached and not ctrl.pushing and not ctrl.relief_on and ctrl.ref == tgt and abs(tgt - pm) < 0.5:
+            self.stable += 1
+            if self.stable >= self.stable_scans:
+                self.settled = True
+                self.rising = False
+                self.left = 0
+        else:
+            self.stable = 0
+        self.pre = requested / ctrl.g
+        if not ctrl.pushing:
+            self.recovering = False
+        if not self.active:
+            self.last = self.pre
+            return requested
+        if ctrl.relief_on:
+            self.left = ctrl.lag = 0
+        if relief and not ctrl.relief_on:
+            self.reconnect = True
+        delta = self.rise_step if self.rising or self.reconnect else math.inf
+        if self.recovering:
+            delta = min(delta, self.rec_step)
+        if self.reduced:
+            delta = 0.0
+        final = min(self.pre, self.admit, max(0, self.last) + delta)
+        self.rising = self.rising and self.admit < hard
+        self.reconnect = final < self.pre
+        if self.reconnect:
+            self.left = 0
+            if not ctrl.pushing and not ctrl.relief_on and (ctrl.I - old_i) * (self.pre - final) > 0:
+                ctrl.I = old_i
+        self.last = final
+        return final * ctrl.g if self.reconnect else requested
+
+
+FLOW_STEP_VARIANTS = ("fixed30", "fixed40", "legacy", "rise", "track", "full")
+
+
+def run_flow_step(rec, plant_kw, step_ms, variant, *, rise_ms, track_ms, recovery_ms,
+                  max_recoveries=2, recovery_scans=500, stable_scans=50, scans=1800):
+    """Run one independent 120 bar trial. All time and edge indices are zero-based ms."""
+    if __package__:
+        from .clamp_flow_step_metrics import flow_step_events
+    else:
+        from clamp_flow_step_metrics import flow_step_events
+
+    if min(rise_ms, track_ms, recovery_ms, max_recoveries, recovery_scans, stable_scans) <= 0:
+        raise ValueError("flow-step periods and budgets must be positive")
+    if variant not in FLOW_STEP_VARIANTS or not 0 <= step_ms < scans:
+        raise ValueError("invalid flow-step variant or step index")
+    cap = np.full(scans, 680.0 if variant == "fixed40" else 510.0)
+    if variant not in ("fixed30", "fixed40"):
+        cap[step_ms:] = 680.0
+    g = PLANT["g"]
+    ctrl = PushController(push_min=60.0, kq=2.0, ksys=3.8, kp=0.6, ki=4.0, ilim=0.5,
+                          out_max=cap[0] / g, relief=-300.0 / g, fix=True, notch=46.0)
+    ctrl.ref = ctrl.tgt = ctrl.latched = ctrl.prev_ref = 15.0
+    ctrl.dl = [15.0] * ctrl.nd
+    plant = TogglePlant(rec, **plant_kw)
+    state = None
+    if variant in ("rise", "track", "full"):
+        state = FlowStep(variant, g, rise_ms=rise_ms, track_ms=track_ms, recovery_ms=recovery_ms,
+                         max_recoveries=max_recoveries, recovery_scans=recovery_scans, stable_scans=stable_scans)
+    pressure, rpm, tracking = np.zeros((3, scans))
+    pushing, braking = np.zeros((2, scans), dtype=bool)
+    for k in range(scans):
+        ctrl.omax = float(cap[k]) / g
+        pm = plant.meas()
+        if state:
+            rpm[k] = state.step(ctrl, 120.0, pm)
+            tracking[k] = max(0.0, state.term)
+        else:
+            rpm[k] = ctrl.step(120.0, pm)
+        braking[k] = 120.0 - pm <= ctrl.brake_distance(max(ctrl.v, 0.0))
+        plant.step(rpm[k])
+        pressure[k], pushing[k] = plant.meas(), ctrl.pushing
+
+    metrics = toggle_metrics(pressure, 120.0) or dict(t100=None, peak=None, s2=None, low=None, valley=None)
+    hit = metrics["t100"]
+    ripple = float(np.ptp(pressure[-500:])) if hit is not None and scans - hit >= 500 else None
+    entries = np.flatnonzero(pushing & ~np.r_[False, pushing[:-1]])[1:]
+    delta = np.diff(rpm)
+    return dict(metrics, pressure=pressure, rpm=rpm, pushing=pushing, raw_cap_rpm=cap,
+                positive_tracking=tracking, braking=braking, events=flow_step_events(rpm, pressure),
+                ripple500=ripple, max_up=float(delta.max(initial=0)), max_down=float(delta.min(initial=0)),
+                retries=len(entries), rejoin=entries[entries >= step_ms])
+
+
+def flow_step_failures(row, legacy, step, variant, *, rise_ms, recovery_ms, track_ms):
+    """Absolute gates for all rows, paired gates for modified trajectories only."""
+    failed = []
+    if row["ripple500"] is None:
+        failed.append("window")
+    for key, limit in (("t100", 1000), ("peak", 125), ("s2", 100)):
+        if row[key] is None or row[key] > limit:
+            failed.append(key)
+    if row["events"]:
+        failed.append("events")
+    rpm = row["rpm"]
+    if np.any(rpm > row["raw_cap_rpm"] + 1e-3) or np.any(rpm < -300.0 - 1e-3):
+        failed.append("cap")
+    if variant in ("rise", "track", "full"):
+        if any(not np.array_equal(row[k][:step], legacy[k][:step]) for k in ("rpm", "pressure", "pushing")):
+            failed.append("prefix")
+        if step and rpm[step] > max(0, rpm[step - 1]) + 170 / rise_ms + 1e-3:
+            failed.append("rise")
+        if np.any(row["positive_tracking"][row["braking"]]):
+            failed.append("braking")
+        idx = row["rejoin"]
+        if variant == "full" and np.any(rpm[idx] > np.maximum(0, rpm[idx - 1]) + 170 / recovery_ms + 1e-3):
+            failed.append("rejoin")
+        for key, eps in (("t100", 0), ("peak", 1e-6), ("s2", 0), ("ripple500", 1e-6)):
+            if row[key] is None or legacy[key] is None or row[key] > legacy[key] + eps:
+                failed.append("paired_" + key)
+    return failed
+
+
+def cmd_toggle_step(args):
+    """Keep failed results visible, including the fixed 30% control."""
+    PLANT["g"] = 1000.0 / (50.0 * 0.95)
+    rec = toggle_record(args.csv, 120, 15)
+    plants = toggle_robust()
+    plants.sort(key=lambda pair: pair[0] not in ("nominal", "load +8%"))
+    baseline = {}
+    for label, kw in plants:
+        for step in args.step_ms:
+            baseline[label, step] = run_flow_step(rec, kw, step, "legacy", rise_ms=args.rise_ms,
+                                                  track_ms=args.track_ms, recovery_ms=args.recovery_ms)
+
+    def evaluate(variant, times, budget):
+        rise, track, recovery = times
+        count, duration, stable = budget
+        config = dict(rise_ms=rise, track_ms=track, recovery_ms=recovery)
+        desc = f"{variant} ms={rise}/{track}/{recovery} budget={count}/{duration}/{stable}"
+        worst = {}
+        failures = set()
+        for label, kw in plants:
+            for step in args.step_ms:
+                old = baseline[label, step]
+                row = old if variant == "legacy" else run_flow_step(
+                    rec, kw, step, variant, **config, max_recoveries=count,
+                    recovery_scans=duration, stable_scans=stable)
+                failed = flow_step_failures(row, old, step, variant, **config)
+                failures.update(failed)
+                where = f"{label}@{step}"
+                values = {k: row[k] for k in ("t100", "peak", "s2", "ripple500", "retries")}
+                values["events"] = len(row["events"])
+                for key, value in values.items():
+                    v = math.inf if value is None else value
+                    if key not in worst or v > worst[key][0]:
+                        worst[key] = (v, where)
+                metrics = " ".join(f"{k}={v}" for k, v in values.items())
+                verdict = "FAIL " + ",".join(failed) if failed else "PASS"
+                edges = np.flatnonzero(np.diff(row["pushing"], prepend=False)).tolist()
+                print(f"{desc} {where} {metrics} valley={row['valley']} low={row['low']} push_edges={edges} "
+                      f"rpm/scan=[{row['max_down']:.3f},{row['max_up']:.3f}] {verdict}")
+        summary = " ".join(f"{k}={v:.9g}@{where}" for k, (v, where) in worst.items())
+        print(f"WORST {desc} {summary} {'FAIL' if failures else 'PASS'}")
+        protected = not failures.intersection(("prefix", "rise", "braking", "rejoin", "cap"))
+        return (not protected, *(worst[k][0] for k in ("events", "t100", "peak", "ripple500"))), not failures
+
+    defaults = (args.max_recoveries, args.recovery_scans, args.stable_scans)
+    candidates = []
+    all_passed = True
+    for variant in args.variants:
+        rises = (20, 40, 80) if args.sweep and variant in ("rise", "track", "full") else (args.rise_ms,)
+        tracks = (6, 12, 24) if args.sweep and variant in ("track", "full") else (args.track_ms,)
+        recoveries = (20, 40, 80) if args.sweep and variant == "full" else (args.recovery_ms,)
+        for times in product(rises, tracks, recoveries):
+            score, passed = evaluate(variant, times, defaults)
+            all_passed &= passed
+            if variant == "full":
+                candidates.append((not passed, score, times, defaults))
+    if candidates:
+        if args.sweep:
+            # When none pass, explore budgets on the best protected row only.
+            shortlist = [c for c in candidates if not c[0]] or [min(candidates)]
+            for _, _, times, _ in shortlist:
+                for budget in product((1, 2, 3), (250, 500, 750), (20, 50)):
+                    if budget != defaults:
+                        score, passed = evaluate("full", times, budget)
+                        candidates.append((not passed, score, times, budget))
+        failed, _, times, budget = min(candidates)
+        print(f"OFFLINE full {'FAIL' if failed else 'PASS'} times={times} budget={budget}")
+        if failed:
+            raise SystemExit(1)
+    elif not all_passed:
+        raise SystemExit(1)
 
 
 def cmd_toggle(args):
@@ -1349,6 +1636,19 @@ def main():
     p.add_argument("--i0", type=float, default=0.0, help="integral carried in from the LP step [L/min]")
     p.add_argument("--ms", type=int, default=3000, help="HP step length [ms]")
     p.set_defaults(func=cmd_toggle)
+
+    p = sub.add_parser("toggle-step", help="offline clamp cap step, paired with legacy at each operating point")
+    p.add_argument("csv", help="automatic 15 to 120 bar recording for the toggle load curve")
+    p.add_argument("--step-ms", nargs="+", type=int, default=[229, 331])
+    p.add_argument("--variants", nargs="+", choices=FLOW_STEP_VARIANTS, default=FLOW_STEP_VARIANTS)
+    p.add_argument("--sweep", action="store_true", help="screen rise, tracking, recovery and budget combinations")
+    p.add_argument("--rise-ms", type=int, default=80)
+    p.add_argument("--track-ms", type=int, default=12)
+    p.add_argument("--recovery-ms", type=int, default=80)
+    p.add_argument("--max-recoveries", type=int, default=2)
+    p.add_argument("--recovery-scans", type=int, default=500)
+    p.add_argument("--stable-scans", type=int, default=50)
+    p.set_defaults(func=cmd_toggle_step)
 
     p = sub.add_parser("stall", help="1210 loaded inject stall, pressure-limit braking point (spec 2026-12-10)")
     p.add_argument("--validate", action="store_true", help="old limiter PI vs the two recordings (§3.1)")
