@@ -36,23 +36,28 @@ typedef struct {
     HYD_REAL motionFeedMaxTarget;   /* bar, parameter 44: segment targets below it may feed; 0 disables */
     HYD_REAL motionFeedMinVelocity; /* mm/s, parameter 45; 0 disables */
     HYD_REAL drivenVelocity;        /* mm/s, filtered position rate along the drive direction */
+    HYD_REAL flowRisePerScan;      /* L/min per 1 ms, parameter 48, zero disables */
 } HYD_PressureControllerInput;
 
-/* One pressure target on one axis. preRequest is before output protection,
- * lastApplied is the previous final command. Both are in L/min. */
+/* One pressure target. preRequest is before protection. The last final
+ * command is owned by the axis. Flags are internal, never serialized. */
 typedef struct {
-    HYD_REAL target, rawCap, hardCap, admitted, lastApplied, preRequest;
-    HYD_REAL gap, lastIntegral, peakPressure;
-    HYD_UINT16 recoveryScans, trackLeft;
-    HYD_UINT8 recoveries, stableScans;
-    HYD_BOOL recoveryPending, gentleRecovery;
-    HYD_BOOL valid, sawPush, active, rising, recovering, settled, exhausted;
-    HYD_BOOL capReduced, reverseMotion, reached, wasLimited, reconnect;
+    HYD_REAL target, rawCap, hardCap, admitted, preRequest;
+    HYD_REAL gap, peakPressure;
+    HYD_UINT16 recoveryScans;
+    HYD_UINT8 trackLeft, recoveries, stableScans, underScans;
+    HYD_BOOL valid:1, sawPush:1, active:1, rising:1, recovering:1;
+    HYD_BOOL recoveryPending:1, gentleRecovery:1, reached:1;
+    HYD_BOOL settled:1, exhausted:1, capReduced:1, wasLimited:1;
+    HYD_BOOL requestClipped:1, reconnect:1;
 } HYD_PressureFlowStepState;
 
-/* One rate for the pre-protection request and the final pump guard. */
-static inline HYD_REAL HYD_ClampRecoveryRate(const HYD_PressureFlowStepState* step) {
-    return step->gentleRecovery ? 0.25f * HYD_CLAMP_RECOVERY_RPM_S : HYD_CLAMP_RECOVERY_RPM_S;
+/* Both upstream and final limits use the same increment in L/min. */
+static inline HYD_REAL HYD_PressureFlowStepDelta(const HYD_PressureFlowStepState* step,
+                                                 HYD_REAL risePerScan) {
+    if (step->capReduced) return 0.0f;
+    return step->recovering && step->gentleRecovery
+        ? risePerScan * HYD_PRESSURE_STEP_GENTLE_RATIO : risePerScan;
 }
 
 typedef struct {
@@ -113,8 +118,7 @@ typedef struct {
     HYD_BOOL reliefActive;
     HYD_REAL referencePressureRate; /* bar/s, model path only */
     HYD_REAL rippleCompFlow;        /* L/min, model path only */
-    /* Same-scan fallback if diagnostics veto positive handover tracking. */
-    HYD_REAL positiveTrackCandidate, untrackedFlow;
+    HYD_REAL previousIntegral;     /* before this scan, for downstream anti-windup */
 } HYD_PressureControllerOutput;
 
 typedef enum {
@@ -165,10 +169,12 @@ HYD_BOOL HYD_PressureController_ResolveRateLimits(HYD_REAL kqBarPerSecRpm,
                                                   HYD_REAL reliefFlow,
                                                   HYD_REAL* riseRate,
                                                   HYD_REAL* fallRate);
-/* Once per pressure scan, before UpdatePush. Returns the admitted flow cap. */
+/* Once per pressure scan, before UpdatePush. Returns the admitted flow cap.
+ * lastApplied is the previous final axis request. risePerScan is the same
+ * L/min increment passed to Execute and the final output guard. */
 HYD_REAL HYD_PressureController_PrepareFlowStep(
     HYD_PressureControllerState* state, HYD_REAL target, HYD_REAL rawCap,
-    HYD_REAL hardCap, HYD_REAL lastApplied, HYD_REAL gain, HYD_BOOL eligible);
+    HYD_REAL hardCap, HYD_REAL lastApplied, HYD_REAL risePerScan, HYD_BOOL eligible);
 /* Pressure push/handover decision (spec 2026-12-05 §4.1), called once per scan
  * before the reference step. Updates the push-only dP/dt from the last
  * scan's pressure. ACTIVE: put the reference on seedPressure with slope

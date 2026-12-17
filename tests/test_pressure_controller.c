@@ -715,7 +715,7 @@ static void check_clamp_handover(HYD_REAL previous, HYD_REAL measured, HYD_REAL 
     s.pushActive = true;
     s.flowStep.valid = s.flowStep.sawPush = s.flowStep.active = true;
     s.flowStep.target = segment.targetPressure = 120.0f;
-    s.flowStep.preRequest = s.flowStep.lastApplied = 32.3f;
+    s.flowStep.preRequest = 32.3f;
     /* Prime the filter one sample earlier and check both sides of the boundary. */
     s.pushRate = (rate - 0.1f * (measured - previous) * 1000.0f) / (0.9f * 0.9f);
     in.measuredPressure = previous;
@@ -751,9 +751,7 @@ static void test_clamp_tracking_window(void) {
     HYD_PressureController_InitState(&s, 117.0f, 20.0f, 0.0f);
     s.flowStep.valid = s.flowStep.sawPush = s.flowStep.active = s.pushActive = true;
     s.flowStep.target = segment.targetPressure = 120.0f;
-    s.flowStep.preRequest = s.flowStep.lastApplied = 20.0f;
-    assert(s.flowStep.reverseMotion);
-    s.flowStep.reverseMotion = false;
+    s.flowStep.preRequest = 20.0f;
     HYD_PressureController_UpdatePush(&s, &in, &out);
     assert(out.action == HYD_PRESSURE_PUSH_HANDOVER);
     fill_model_input(&input, 0.001f);
@@ -764,36 +762,34 @@ static void test_clamp_tracking_window(void) {
     input.targetPressureRate = 12.0f * 64.0f;
     HYD_PressureController_Execute(&segment, &s, &input, &pi);
     assert(pi.outputFlow == 12.0f && pi.trackingTerm == 0.0f);
-    assert(s.flowStep.gap == 8.0f && s.flowStep.trackLeft == 11U);
+    assert(s.flowStep.gap == 0.0f && !s.flowStep.trackLeft);
     in.measuredPressure = input.measuredPressure = 116.0f;
     input.targetPressureRate = 8.5f * 64.0f;  /* P = 0.5, base = 9 */
-    s.flowStep.preRequest = s.flowStep.lastApplied = 12.0f;
+    s.flowStep.preRequest = 12.0f;
     HYD_PressureController_UpdatePush(&s, &in, &out);
     saved = s;
     HYD_PressureController_Execute(&segment, &s, &input, &pi);
-    assert(pi.trackingTerm == 3.0f && pi.outputFlow == 12.0f);
+    assert(pi.trackingTerm == 0.0f && pi.outputFlow == 9.0f);
     assert(pi.feedbackFlow == HYD_Debug_GetValue(3U));
-    assert(pi.positiveTrackCandidate == 3.0f && pi.untrackedFlow == 9.0f);
     for (int left = 10; left >= 0; --left) {
-        assert(s.flowStep.trackLeft == left);
+        assert(!s.flowStep.trackLeft);
         HYD_PressureController_Execute(&segment, &s, &input, &pi);
-        assert(fabs(pi.trackingTerm - fmin(3.0, 8.0 * left / 12.0)) < 1e-5);
+        assert(pi.trackingTerm == 0.0f);
     }
     assert(s.flowStep.gap == 0.0f && pi.outputFlow == 9.5f);
 
-    for (int veto = 0; veto < 7; ++veto) {
+    for (int veto = 0; veto < 5; ++veto) {
         s = saved;
-        if (veto == 0) s.flowStep.reverseMotion = true;
-        if (veto == 1) s.flowStep.wasLimited = true;
-        if (veto == 2) s.flowStep.lastApplied = 6.0f;
-        if (veto == 3) s.flowStep.capReduced = true;
-        if (veto == 4) s.flowStep.reconnect = true;
-        if (veto == 5) s.pushRate = 1.0f;
-        if (veto == 6) HYD_PressureController_RequestTracking(&s, 10.0f);
+        s.flowStep.trackLeft = 11;
+        s.flowStep.gap = -2.0f;
+        if (veto == 0) s.flowStep.wasLimited = true;
+        if (veto == 1) s.flowStep.requestClipped = true;
+        if (veto == 2) s.flowStep.capReduced = true;
+        if (veto == 3) s.flowStep.reconnect = true;
+        if (veto == 4) HYD_PressureController_RequestTracking(&s, 10.0f);
         HYD_PressureController_Execute(&segment, &s, &input, &pi);
-        assert(pi.trackingTerm == 0.0f);
-        if (veto >= 1 && veto <= 4) assert(!s.flowStep.trackLeft && !s.flowStep.gap);
-        if (veto == 6) assert(pi.trackingApplied && pi.outputFlow == 10.0f);
+        assert(pi.trackingTerm == 0.0f && !s.flowStep.trackLeft && !s.flowStep.gap);
+        if (veto == 4) assert(pi.trackingApplied && pi.outputFlow == 10.0f);
     }
 
     /* The old tracked integral may exceed a newly tightened I limit. */
@@ -801,7 +797,7 @@ static void test_clamp_tracking_window(void) {
     s.integralOutput = 2.0f;
     segment.pressureIntegralLimit = 0.5f;
     HYD_PressureController_Execute(&segment, &s, &input, &pi);
-    assert(pi.integralTerm == 0.5f && pi.trackingTerm == 2.5f && pi.outputFlow == 12.0f);
+    assert(pi.integralTerm == 0.5f && pi.trackingTerm == 0.0f && pi.outputFlow == 9.5f);
     segment.pressureIntegralLimit = 10.0f;
 
     s = saved;
@@ -822,6 +818,12 @@ static void test_clamp_tracking_window(void) {
     assert(out.action == HYD_PRESSURE_PUSH_HANDOVER);
     HYD_PressureController_Execute(&segment, &s, &input, &pi);
     assert(pi.trackingTerm == -13.0f && pi.outputFlow == 17.0f);
+    HYD_PressureControllerState decay = s;
+    for (int left = 11; left >= 0; --left) {
+        HYD_PressureController_Execute(&segment, &decay, &input, &pi);
+        assert(fabs(pi.trackingTerm + 13.0 * left / 12.0) < 1e-5);
+    }
+    assert(!decay.flowStep.gap && !decay.flowStep.trackLeft);
     input.targetPressureRate = 1.0f * 64.0f;
     HYD_PressureController_Execute(&segment, &s, &input, &pi);
     assert(pi.trackingTerm == -1.0f && pi.outputFlow == 0.0f);
@@ -973,7 +975,8 @@ static void test_clamp_recovery(HYD_REAL peak, HYD_REAL rise) {
     HYD_PressureController_InitState(&s, peak, 0, 0);
     step->valid = step->active = step->sawPush = true;
     step->target = segment.targetPressure = 120;
-    step->preRequest = step->lastApplied = 200 / gain;
+    input.flowRisePerScan = 170.0f / (3.0f * gain);
+    step->preRequest = 200 / gain;
     step->admitted = step->hardCap = input.outputMax = segment.maxFlow = 680 / gain;
     s.pushActive = true;
     s.pushRate = 1000;
@@ -1051,22 +1054,23 @@ static void test_clamp_recovery_budget(void) {
     fill_model_input(&input, 0.001f);
     input.targetPressure = input.measuredPressure = 100;
     segment.targetPressure = 120;
+    input.flowRisePerScan = 1.0f;
     for (int byTime = 0; byTime <= 1; ++byTime) {
         HYD_PressureController_InitState(&s, 100, 0, 0);
         HYD_PressureFlowStepState *step = &s.flowStep;
         step->target = 120;
         step->valid = step->active = step->sawPush = true;
         step->admitted = step->hardCap = input.outputMax;
-        step->recoveries = HYD_CLAMP_MAX_RECOVERIES - 1;
-        step->recoveryScans = byTime ? HYD_CLAMP_RECOVERY_SCANS - 3 : 0;
+        step->recoveries = HYD_PRESSURE_STEP_MAX_RECOVERIES - 1;
+        step->recoveryScans = byTime ? HYD_PRESSURE_STEP_RECOVERY_SCANS - 3 : 0;
         s.pushLagCount = 14;
         for (int i = 0; i < 3; ++i) {
             HYD_PressureController_UpdatePush(&s, &in, &out);
             HYD_PressureController_Execute(&segment, &s, &input, &pi);
-            assert(s.pushActive && pi.outputFlow > 0 && step->recoveries == HYD_CLAMP_MAX_RECOVERIES);
+            assert(s.pushActive && pi.outputFlow > 0 && step->recoveries == HYD_PRESSURE_STEP_MAX_RECOVERIES);
             step->preRequest = pi.outputFlow;
         }
-        assert(step->recoveryScans == (byTime ? HYD_CLAMP_RECOVERY_SCANS : 3));
+        assert(step->recoveryScans == (byTime ? HYD_PRESSURE_STEP_RECOVERY_SCANS : 3));
         if (!byTime) in.measuredPressure = 118;
         HYD_PressureController_UpdatePush(&s, &in, &out);
         assert(out.action == HYD_PRESSURE_PUSH_HANDOVER && !step->recovering);

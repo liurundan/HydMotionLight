@@ -1913,10 +1913,29 @@ static void test_pressurehandle_accepts_continuousupdate_and_updates_active_targ
 
 static void test_pressurehandle_105_live_cap(void) {
     HYD_PRESSUREHANDLE ph = {0};
+    const HYD_REAL scale = HYD_PRESSURE_MODE_MAX_FLOW_PERCENT / 100.0f;
     __HydMotion_framework_Init();
     ensure_axes_allocated(1);
     HYD_MotionControlFB *fb = __MK_GetPublic_MotionControlFB(0);
     bind_105(fb);
+    HYD_WRITEPARAMETER write = {0};
+    IEC_VAL(write.EN) = IEC_VAL(write.EXECUTE) = true;
+    IEC_VAL(write.AXISID) = 0;
+    IEC_VAL(write.PARAMETERNUMBER) = 48;
+    IEC_VAL(write.VALUE) = 30.0;
+    __mcl_cmd_WriteParameter(&write);
+    ASSERT_TRUE(IEC_VAL(write.DONE) && !IEC_VAL(write.ERROR), "Configure flow rise via IEC");
+#if HYD_REAL_PRECISION_FLOAT
+    for (int sign = -1; sign <= 1; sign += 2) {
+        IEC_VAL(write.EXECUTE) = false;
+        __mcl_cmd_WriteParameter(&write);
+        IEC_VAL(write.EXECUTE) = true;
+        IEC_VAL(write.VALUE) = sign * 1e-60;
+        __mcl_cmd_WriteParameter(&write);
+        ASSERT_TRUE(!IEC_VAL(write.DONE) && IEC_VAL(write.ERROR),
+                    "LREAL underflow must not silently disable parameter 48");
+    }
+#endif
     fb->pumpConfig.displacementMlRev = 50.0f;
     fb->pumpConfig.volumetricEfficiency = 0.95f;
     fb->pumpConfig.maxSpeedRpm = 1700.0f;
@@ -1938,17 +1957,17 @@ static void test_pressurehandle_105_live_cap(void) {
     __mcl_cmd_PressureHandle(&ph);
     fb->AXIS_REF.timestamp += 0.001f;
     __HydMotion_framework_Publish();
-    ASSERT_TRUE(fabs(fb->PUMP_SPEED - 680.0f) < 0.01f, "Initial pressure step keeps 40 percent");
+    ASSERT_TRUE(fabs(fb->PUMP_SPEED - 680.0f * scale) < 0.01f, "Initial pressure step keeps 40 percent");
     IEC_VAL(ph.FLOWLIMITPERCENT) = 30.0f;
     __mcl_cmd_PressureHandle(&ph);
     fb->AXIS_REF.timestamp += 0.001f;
     __HydMotion_framework_Publish();
-    ASSERT_TRUE(fabs(fb->PUMP_SPEED - 510.0f) < 0.01f, "Downshift immediately admits 30 percent");
+    ASSERT_TRUE(fabs(fb->PUMP_SPEED - 510.0f * scale) < 0.01f, "Downshift immediately admits 30 percent");
     IEC_VAL(ph.FLOWLIMITPERCENT) = 40.0f;
     __mcl_cmd_PressureHandle(&ph);
     fb->AXIS_REF.timestamp += 0.001f;
     __HydMotion_framework_Publish();
-    ASSERT_TRUE(!IEC_VAL(ph.ERROR) && fb->PUMP_SPEED > 510.0f && fb->PUMP_SPEED <= 566.68f,
+    ASSERT_TRUE(!IEC_VAL(ph.ERROR) && fabs(fb->PUMP_SPEED - 566.6667f * scale) < 0.01f,
                 "Continuous pressure update slews the 30 to 40 percent step");
 }
 

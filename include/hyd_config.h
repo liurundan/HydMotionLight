@@ -448,33 +448,18 @@ typedef HYD_REAL HYD_TIME;
 #define HYD_PRESSURE_MODE_MAX_FLOW_PERCENT 100.0f
 #endif
 
-/* 105 clamp, pressure cap raised within one target. Rates are in rpm/s. */
-#ifndef HYD_CLAMP_RISE_RPM_S
-#define HYD_CLAMP_RISE_RPM_S 56666.667f
-#endif
-#ifndef HYD_CLAMP_RECOVERY_RPM_S
-#define HYD_CLAMP_RECOVERY_RPM_S HYD_CLAMP_RISE_RPM_S
-#endif
-#ifndef HYD_CLAMP_TRACK_SCANS
-#define HYD_CLAMP_TRACK_SCANS 12U
-#endif
-#if HYD_CLAMP_TRACK_SCANS < 1 || HYD_CLAMP_TRACK_SCANS > 65535
-#error "HYD_CLAMP_TRACK_SCANS must fit a nonzero 16-bit countdown"
-#endif
-#ifndef HYD_CLAMP_STABLE_SCANS
-#define HYD_CLAMP_STABLE_SCANS 50U
-#endif
-#ifndef HYD_CLAMP_MAX_RECOVERIES
-#define HYD_CLAMP_MAX_RECOVERIES 8U
-#endif
-#ifndef HYD_CLAMP_RECOVERY_SCANS
-#define HYD_CLAMP_RECOVERY_SCANS 750U
-#endif
-#if HYD_CLAMP_STABLE_SCANS < 1 || HYD_CLAMP_STABLE_SCANS > 255 || \
-    HYD_CLAMP_MAX_RECOVERIES < 1 || HYD_CLAMP_MAX_RECOVERIES > 255 || \
-    HYD_CLAMP_RECOVERY_SCANS < 1 || HYD_CLAMP_RECOVERY_SCANS > 65535
-#error "Clamp hold and recovery budgets must fit their nonzero counters"
-#endif
+/* Pressure flow transitions (parameter 48), one scan = 1 ms. */
+#define HYD_PRESSURE_STEP_TRACK_SCANS       12U
+#define HYD_PRESSURE_STEP_STABLE_SCANS      50U
+#define HYD_PRESSURE_STEP_MAX_RECOVERIES     8U
+#define HYD_PRESSURE_STEP_RECOVERY_SCANS   750U
+#define HYD_PRESSURE_STEP_UNDER_SCANS      100U
+#define HYD_PRESSURE_STEP_STABLE_BAR        0.5f
+#define HYD_PRESSURE_STEP_DROP_BAR          8.0f
+#define HYD_PRESSURE_STEP_GENTLE_RATIO      0.25f
+/* At 1 ms the smallest recovery increment must still advance a REAL
+ * accumulator near full scale. This is a precision bound, not a timeout. */
+#define HYD_MAX_PRESSURE_FLOW_RISE_TIME_MS (HYD_PRESSURE_STEP_GENTLE_RATIO / HYD_REAL_EPSILON)
 
 /* 压力段名义保压前馈（src/motion_control.c；docs/data_deg/bug3/105_PI低压模保提速方案.md §4）。
  * 配置了 ksys（参数 34）时前馈取参考压力下的泄漏流量 r/(ksys·G)；未辨识 ksys 的轴

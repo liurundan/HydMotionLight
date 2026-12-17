@@ -346,7 +346,6 @@ static void test_pressure_notch_and_push_parameters_roundtrip_and_validation(voi
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_NOTCH_HZ, 43, "Notch centre is parameter 43");
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 44, "Push gate is parameter 44");
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_MOTION_MIN_VEL, 45, "Motion feed threshold is parameter 45");
-    ASSERT_EQ((int)HYD_PARAM_COUNT, 48, "Parameter count follows parameter 47");
 
     ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_NOTCH_HZ, &value),
                 "Notch centre should be readable");
@@ -402,7 +401,6 @@ static void test_pressure_limit_brake_parameters_roundtrip_and_validation(void) 
 
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, 46, "Brake margin is parameter 46");
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_LIMIT_KQ, 47, "Limiter Kq is parameter 47");
-    ASSERT_EQ((int)HYD_PARAM_COUNT, 48, "Parameter count follows parameter 47");
 
     ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, &value),
                 "Brake margin should be readable");
@@ -567,7 +565,29 @@ static void test_init_syncs_legacy_fields(void) {
                 "Legacy _useSimulation should be false after Init");
 }
 
+static void test_pressure_flow_rise_time(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+    const HYD_REAL invalid[] = {-1.0f, NAN, INFINITY, HYD_MAX_PRESSURE_FLOW_RISE_TIME_MS * 2.0f};
+    HYD_MotionControlFB_Init(&fb);
+    ASSERT_EQ((int)HYD_PARAM_PRESSURE_FLOW_RISE_TIME, 48, "IEC parameter number for pressure flow rise");
+    ASSERT_EQ((int)HYD_PARAM_COUNT, 49, "Parameter count follows parameter 48");
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, 48, &value) && value == 0.0f,
+                "Parameter 48 defaults to disabled");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, 48, 30.0f), "Enable 30 ms full-scale rise");
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, 48, invalid[i]), "Reject invalid rise time");
+    }
+    HYD_MotionControlFB_SoftReset(&fb);
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, 48, &value) && value == 30.0f,
+                "Rejected writes and soft reset preserve the rise time");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, 48, 0.0f), "Allow disabling while idle");
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, 48, &value) && value == 0.0f,
+                "Zero disables flow transitions");
+}
+
 int main(void) {
+    test_pressure_flow_rise_time();
     test_init_sets_defaults();
     test_init_syncs_legacy_fields();
     test_write_read_roundtrip();

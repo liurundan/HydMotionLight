@@ -184,6 +184,7 @@ static void check_clamp_underpressure_stop(void) {
     configure(&axis, HYD_PARAM_KSYS_BAR_PER_RPM, 3.8f);
     configure(&axis, HYD_PARAM_KQ_BAR_PER_S_RPM, 2);
     configure(&axis, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 60);
+    configure(&axis, HYD_PARAM_PRESSURE_FLOW_RISE_TIME, 30);
     configure(&axis, HYD_PARAM_TIMEOUT_LIMIT, 0.1f);
     start_axis(&peer, 55, 55, 0);
     HYD_PressureFlowStepState *step = &axis.fb->_pressureController.flowStep;
@@ -199,15 +200,72 @@ static void check_clamp_underpressure_stop(void) {
     }
     /* Manual pressure has no motion watchdog, even when configured globally. */
     assert(axis.fb->_activeSegment.timeoutLimit == 0 && axis.fb->_activeSegment.endCondition == HYD_END_MANUAL);
-    assert(step->active && step->exhausted && step->recoveryScans == HYD_CLAMP_RECOVERY_SCANS);
+    assert(step->active && step->exhausted && step->recoveryScans == HYD_PRESSURE_STEP_RECOVERY_SCANS);
     assert(!step->settled && !axis.fb->_pressureController.pushActive && axis.fb->PUMP_SPEED > 0);
+    HYD_READERROR diag = {0};
+    diag.ENABLE.value = true;
+    diag.AXISID.value = axis.pressure.AXISID.value;
+    __mcl_cmd_ReadError(&diag);
+    assert(diag.VALID.value && axis.fb->DIAGNOSTIC.underPressure && !diag.ERROR.value);
+    assert(diag.ERRORID.value == HYD_DIAG_CODE_UNDER_PRESSURE);
+    assert(axis.fb->DIAGNOSTIC.protectionAction == HYD_PROTECTION_ACTION_WARNING);
+    /* A concurrent ceiling violation still owns the primary diagnostic. */
+    axis.fb->_pressureCeilingCriteria.debounceTime = 0;
+    scan_axis(&axis, 1001);
+    scan_axis(&peer, 1001);
+    axis.fb->_activeSegment.pressureCeiling = 90;
+    __HydMotion_framework_Publish();
+    __mcl_cmd_ReadError(&diag);
+    assert(axis.fb->DIAGNOSTIC.underPressure && axis.fb->DIAGNOSTIC.pressureCeilingExceeded);
+    assert(axis.fb->DIAGNOSTIC.protectionAction == HYD_PROTECTION_ACTION_DERATE);
+    assert(!diag.ERROR.value && diag.ERRORID.value == HYD_DIAG_CODE_NONE);
     stop.EN.value = stop.EXECUTE.value = true;
     stop.AXISID.value = axis.pressure.AXISID.value;
     stop.DECELERATION.value = 20;
     __mcl_cmd_Stop(&stop);
     assert(stop.BUSY.value && !stop.ERROR.value && !step->active && !step->recoveryScans);
     assert(axis.fb->PUMP_SPEED == 0 && pump_request() == peer.fb->PUMP_SPEED && peer.fb->PUMP_SPEED > 0);
+    __mcl_cmd_ReadError(&diag);
+    assert(diag.VALID.value && !diag.ERRORID.value);
+    diag.ENABLE.value = false;
+    __mcl_cmd_ReadError(&diag);
+    assert(!diag.VALID.value && !diag.ERRORID.value);
     HYD_ToggleMechanismPool_Release(axis.fb->mechanismSlot);
+}
+
+static void check_pressure_drop_after_settling(void) {
+    PressureAxis axis = {0};
+    HYD_READERROR diag = {0};
+    __HydMotion_framework_Init();
+    init_axis(&axis, 120, 80, 0);
+    configure(&axis, HYD_PARAM_PRESSURE_CONTROLLER_TYPE, HYD_PRESSURE_CONTROLLER_PI);
+    configure(&axis, HYD_PARAM_KSYS_BAR_PER_RPM, 3.8f);
+    configure(&axis, HYD_PARAM_KQ_BAR_PER_S_RPM, 2);
+    configure(&axis, HYD_PARAM_PRESSURE_PUSH_MIN_BAR, 60);
+    configure(&axis, HYD_PARAM_PRESSURE_FLOW_RISE_TIME, 30);
+    diag.ENABLE.value = true;
+    diag.AXISID.value = axis.pressure.AXISID.value;
+    for (int i = 1; i <= 410; ++i) {
+        if (i == 5) axis.pressure.FLOWLIMITPERCENT.value = 40;
+        if (i == 10) axis.feedback.ACT_PRESSURE.value = 120;
+        if (i == 201 || i == 301) axis.feedback.ACT_PRESSURE.value = 110;
+        /* Exactly 5 bar below target interrupts the first 99-scan drop. */
+        if (i == 300) axis.feedback.ACT_PRESSURE.value = 115;
+        if (i == 401) axis.feedback.ACT_PRESSURE.value = 120;
+        scan_axis(&axis, i);
+        __HydMotion_framework_Publish();
+        __mcl_cmd_ReadError(&diag);
+        if (i == 200) assert(axis.fb->_pressureController.flowStep.settled);
+        if (i > 200) assert(!axis.fb->_pressureController.pushActive);
+        assert(!diag.ERROR.value && !axis.pressure.ERROR.value && axis.pressure.ACTIVE.value);
+        assert(diag.ERRORID.value == (i == 400 ? HYD_DIAG_CODE_UNDER_PRESSURE : HYD_DIAG_CODE_NONE));
+        if (i == 400) assert(!axis.pressure.INPRESSURE.value && diag.BUSY.value);
+    }
+    axis.feedback.ACT_PRESSURE.value = NAN;
+    scan_axis(&axis, 411);
+    __HydMotion_framework_Publish();
+    __mcl_cmd_ReadError(&diag);
+    assert(diag.ERROR.value && diag.ERRORID.value == HYD_DIAG_CODE_SENSOR_FAULT);
 }
 
 static void check_position_to_relief_stop(void) {
@@ -265,6 +323,7 @@ int main(void) {
     failures += check_stop("relief complete, cylinder moving", 0.0f, 0.0f, 75.0f, 0, false);
     failures += check_stop("relief complete, stationary", 0.0f, 0.0f, 0.0f, 0, false);
     failures += check_stop("relief with another axis supplying flow", 0.0f, 18.8f, 150.0f, -1, true);
+    check_pressure_drop_after_settling();
     check_clamp_underpressure_stop();
     check_position_to_relief_stop();
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;

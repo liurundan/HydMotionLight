@@ -1,5 +1,7 @@
 # 105 高压锁模流量阶跃抑振（方案 C）实施计划
 
+> **2026-12-15 修订**　下文保留 12 月 14 日首版的实施记录和试验参数。通用实现以[现行规格 §5](../../2026-12-14-clamp-high-pressure-flow-step-spec.md)和[复核结果](2026-12-14-clamp-high-pressure-flow-step-results.md)为准。首次范围、Task 3 的 105 几何比对、固定 rpm/s 以及 Task 4 的正补流和撤销逻辑均已取消。按轴配置参数 48，默认关闭，交接只保留负差跟踪。Task 5 增加了持续欠压提示。禁止根据历史清单恢复机型门槛或添加点动标志。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 消除高压锁模段内流量上限上调引发的反复大幅削流、恢复及压力振荡，保留必要制动、达压效率和保压性能。

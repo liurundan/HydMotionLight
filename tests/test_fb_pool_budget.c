@@ -23,6 +23,14 @@ int main(void) {
                (unsigned long)sizeof(HYD_FbBudgetProbe));
         return 1;
     }
+    /* Float, short-enum production layout before pressure flow transitions
+     * used 3312 B/axis. Budget 40 B including the new axis parameter. */
+#if HYD_REAL_PRECISION_FLOAT && HYD_ENABLE_MECHANISM_TELEMETRY && !HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY
+    if (perAxis > 3312U + 40U) {
+        printf("FAIL: pressure flow transition exceeds 40 B/axis budget\n");
+        return 1;
+    }
+#endif
     if (pool > budget) {
         printf("FAIL: the FB pool exceeds .motionAlgoSection; shrink HYD_MotionControlFB "
                "or HYD_MAX_AXIS_MOTION (needs user approval, spec 2026-12-05 §5)\n");

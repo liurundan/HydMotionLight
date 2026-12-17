@@ -611,6 +611,7 @@ typedef enum {
     HYD_PARAM_PRESSURE_MOTION_MIN_VEL,  /* mm/s; pressure-segment motion flow feed below parameter 44 (docs/data_deg/bug3/105_PI低压模保提速方案.md §3), 0 = off */
     HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, /* bar; motion-segment pressure-limit braking margin (spec 2026-12-10 §4), 0 = off */
     HYD_PARAM_PRESSURE_LIMIT_KQ,        /* bar/s per rpm; pressure-limit brake feedforward Kq, 0 uses parameter 37 */
+    HYD_PARAM_PRESSURE_FLOW_RISE_TIME,  /* 48: ms for 0..100% of pressure mode flow. 0 disables. */
     HYD_PARAM_COUNT
 } HYD_ParameterNumber;
 
@@ -657,6 +658,7 @@ typedef struct {
     HYD_REAL pressureMotionMinVel;       /* mm/s; motion flow feed threshold, 0 = off */
     HYD_REAL pressureLimitBrakeBar;      /* bar; pressure-limit braking margin, 0 = off */
     HYD_REAL pressureLimitKq;            /* bar/s per rpm; pressure-limit brake Kq, 0 uses parameter 37 */
+    HYD_REAL pressureFlowRiseTimeMs;      /* full-scale rise time, configured while idle */
 } HYD_MotionFBParams;
 
 /* ============================================================================

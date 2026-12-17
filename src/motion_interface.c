@@ -3203,8 +3203,9 @@ void __mcl_cmd_ReadError(HYD_READERROR* data__)
     IEC_BOOL enable = __GET_VAR(data__->ENABLE);
     IEC_SINT axisIndex = __GET_VAR(data__->AXISID);
 
-    if (!axisIndexIsAllocated(axisIndex))
+    if (!enable || !axisIndexIsAllocated(axisIndex))
     {
+        __SET_VAR(data__->, VALID,, false);
         __SET_VAR(data__->, ERROR,, false);
         __SET_VAR(data__->, ERRORID,, (IEC_WORD)0);
         __SET_VAR(data__->, BUSY,, false);
@@ -3213,20 +3214,20 @@ void __mcl_cmd_ReadError(HYD_READERROR* data__)
 
     HYD_MotionControlFB* fb = &HYD_MotionControlFB_inst[axisIndex];
 
-    if (enable)
-    {
-        __SET_VAR(data__->, ERROR,, HYD_MotionControlFB_IsError(fb) ? true : false);
-        __SET_VAR(data__->, ERRORID,, (IEC_WORD)fb->ERROR_ID);
-        __SET_VAR(data__->, BUSY,, HYD_MotionControlFB_IsBusy(fb) ? true : false);
+    HYD_BOOL fault = HYD_MotionControlFB_IsError(fb);
+    HYD_DiagnosticCode code = fb->ERROR_ID;
+    /* Keep ERROR and the core ERROR_ID fault-only. Expose the confirmed
+     * parameter-48 warning on this reader while the same command runs. */
+    if (!fault && fb->STATE.active && !fb->_isStopping &&
+        fb->FB_STATE != HYD_FB_STATE_HOLD &&
+        fb->_pressureController.flowStep.underScans == HYD_PRESSURE_STEP_UNDER_SCANS &&
+        fb->DIAGNOSTIC.code == HYD_DIAG_CODE_UNDER_PRESSURE) {
+        code = HYD_DIAG_CODE_UNDER_PRESSURE;
     }
-    else
-    {
-        __SET_VAR(data__->, ERROR,, false);
-        __SET_VAR(data__->, ERRORID,, (IEC_WORD)0);
-        __SET_VAR(data__->, BUSY,, false);
-    }
-
-
+    __SET_VAR(data__->, VALID,, true);
+    __SET_VAR(data__->, ERROR,, fault);
+    __SET_VAR(data__->, ERRORID,, (IEC_WORD)code);
+    __SET_VAR(data__->, BUSY,, HYD_MotionControlFB_IsBusy(fb));
 }
 
 void __mcl_cmd_ReadSimFeedback(HYD_READSIMFEEDBACK* data__)
@@ -3361,7 +3362,12 @@ void __mcl_cmd_WriteParameter(HYD_WRITEPARAMETER *data__)
     if (execRising)
     {
         IEC_LREAL value = __GET_VAR(data__->VALUE);
-        if (HYD_MotionControlFB_WriteParameter(fb, __GET_VAR(data__->PARAMETERNUMBER), (HYD_REAL)value))
+        int number = __GET_VAR(data__->PARAMETERNUMBER);
+        /* Do not let a nonzero LREAL narrow to the opt-out value. */
+        HYD_BOOL representable = number != HYD_PARAM_PRESSURE_FLOW_RISE_TIME ||
+            (value >= 0.0 && value <= HYD_MAX_PRESSURE_FLOW_RISE_TIME_MS &&
+             (value == 0.0 || (HYD_REAL)value > 0.0f));
+        if (representable && HYD_MotionControlFB_WriteParameter(fb, number, (HYD_REAL)value))
         {
             __SET_VAR(data__->, DONE,, true);
             __SET_VAR(data__->, BUSY,, false);

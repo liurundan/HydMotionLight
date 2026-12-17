@@ -394,9 +394,7 @@ class HoldController:
             if self.relief_on:
                 flow.left = 0
             else:
-                braking = tgt - pm <= self.brake_distance(max(self.v, 0.0))
-                closing = flow.closing and self.v <= 0 and pm < self.ref and flow.last > 0
-                pt += flow.track(ff + pt + self.I, flow.handover, braking, closing)
+                pt += flow.track(ff + pt + self.I, flow.handover)
         u = ff + pt + cand
         accept = (omin <= u <= upper) or (u > upper and e < 0) or (u < omin and e > 0)
         if self.freeze_moving and (self.rate != 0.0 or any(abs(x - self.ref) > 1e-6 for x in self.dl)):
@@ -1188,22 +1186,52 @@ def toggle_metrics(P, T):
                 low=float(P[f:].min()))
 
 
+def _flow_step_rpm_steps(pump_max, pressure_flow_rise_time_ms, rise_ms, recovery_ms):
+    if not math.isfinite(pump_max) or pump_max <= 0:
+        raise ValueError("pump maximum speed must be finite and positive")
+    if pressure_flow_rise_time_ms is not None:
+        if rise_ms is not None or recovery_ms is not None:
+            raise ValueError("parameter 48 cannot be combined with historical rise/recovery times")
+        # Match the 1 ms C controller, including float precision at full scale.
+        max_ms = 0.25 / np.finfo(np.float32).eps
+        if not 0 <= pressure_flow_rise_time_ms <= max_ms:
+            raise ValueError(f"parameter 48 must be in [0, {max_ms:g}] ms")
+        cycle_ms = DT * 1000
+        step = pump_max * cycle_ms / max(cycle_ms, pressure_flow_rise_time_ms) if pressure_flow_rise_time_ms else 0.0
+        return step, step
+
+    rise_ms = 80 if rise_ms is None else rise_ms
+    recovery_ms = 80 if recovery_ms is None else recovery_ms
+    if not all(math.isfinite(t) and t > 0 for t in (rise_ms, recovery_ms)):
+        raise ValueError("historical rise and recovery times must be finite and positive")
+    return 170.0 / rise_ms, 170.0 / recovery_ms
+
+
+def _flow_step_budget(pressure_flow_rise_time_ms, overrides):
+    defaults = (2, 500, 50) if pressure_flow_rise_time_ms is None else (8, 750, 50)
+    return tuple(default if value is None else value for default, value in zip(defaults, overrides))
+
+
 class FlowStep:
     """Offline transition state for one HP target. Flow is in L/min, speed in rpm."""
 
-    def __init__(self, variant, gain, *, rise_ms, track_ms, recovery_ms, max_recoveries,
-                 recovery_scans, stable_scans):
+    def __init__(self, variant, gain, *, track_ms=12, pressure_flow_rise_time_ms=None,
+                 pump_max=1700.0, rise_ms=None, recovery_ms=None, max_recoveries=None,
+                 recovery_scans=None, stable_scans=None):
+        budget = _flow_step_budget(pressure_flow_rise_time_ms, (max_recoveries, recovery_scans, stable_scans))
+        if min(track_ms, *budget) <= 0:
+            raise ValueError("flow-step tracking and budgets must be positive")
+        rise_rpm, recovery_rpm = _flow_step_rpm_steps(pump_max, pressure_flow_rise_time_ms, rise_ms, recovery_ms)
         self.variant = variant
-        self.rise_step = 170.0 / rise_ms / gain
-        self.rec_step = self.max_rec_step = 170.0 / recovery_ms / gain
+        self.rise_step = rise_rpm / gain
+        self.rec_step = self.max_rec_step = recovery_rpm / gain
         self.peak_pressure = 0.0
         self.window = track_ms
-        self.limit, self.budget, self.stable_scans = max_recoveries, recovery_scans, stable_scans
+        self.limit, self.budget, self.stable_scans = budget
         self.recoveries = self.used = self.stable = self.left = 0
         self.active = self.recovering = self.rising = self.reconnect = False
         self.reached = self.settled = self.saw_push = False
         self.handover = self.reduced = False
-        self.closing = False  # No trusted displacement signal in the plant.
         self.hard = self.admit = self.pre = self.last = self.gap = self.term = 0.0
 
     def begin_recovery(self, pm):
@@ -1219,28 +1247,29 @@ class FlowStep:
             self.recovering = True
         return True
 
-    def track(self, base, handover, braking, closing):
+    def track(self, base, handover):
         if self.variant == "rise" or self.reconnect or self.pre != self.last or self.reduced:
             self.left = 0
             return 0.0
         # A saturated PI cannot execute the portion beyond the cap. Carrying
         # that excess as negative tracking would suppress a later valid request.
-        executable = min(max(0, base), self.admit)
-        headroom = min(max(0, self.pre), self.admit) - executable
         if handover:
-            self.gap, self.left = headroom, self.window
+            executable = min(max(0, base), self.admit)
+            previous = min(max(0, self.pre), self.admit)
+            self.gap = min(0, previous - executable)
+            self.left = self.window if self.gap < 0 else 0
         if not self.left:
             return 0.0
         term = self.gap * self.left / self.window
         self.left -= 1
         if not self.left:
             self.gap = 0.0
-        if term > 0:
-            term = min(term, max(0, headroom)) if base > 0 and closing and not braking else 0.0
         self.term = max(-max(base, 0), term)
         return self.term
 
     def step(self, ctrl, tgt, pm):
+        if not self.rise_step:
+            return ctrl.step(tgt, pm)
         # The trial has no downstream derating. Raw and hard cap move together.
         hard = ctrl.omax
         self.term = 0.0
@@ -1304,37 +1333,41 @@ class FlowStep:
 FLOW_STEP_VARIANTS = ("fixed30", "fixed40", "legacy", "rise", "track", "full")
 
 
-def run_flow_step(rec, plant_kw, step_ms, variant, *, rise_ms, track_ms, recovery_ms,
-                  max_recoveries=2, recovery_scans=500, stable_scans=50, scans=1800):
-    """Run one independent 120 bar trial. All time and edge indices are zero-based ms."""
+def run_flow_step(rec, plant_kw, step_ms, variant, *, track_ms=12,
+                  pressure_flow_rise_time_ms=None, pump_max=1700.0, rise_ms=None,
+                  recovery_ms=None, max_recoveries=None, recovery_scans=None, stable_scans=None,
+                  scans=1800):
+    """Run one independent 120 bar trial. All time and edge indices are zero-based ms.
+
+    pump_max is the full pressure-mode rpm limit. When parameter 48 is omitted,
+    rise_ms and recovery_ms retain their historical 170 rpm-equivalent meaning.
+    """
     if __package__:
         from .clamp_flow_step_metrics import flow_step_events
     else:
         from clamp_flow_step_metrics import flow_step_events
 
-    if min(rise_ms, track_ms, recovery_ms, max_recoveries, recovery_scans, stable_scans) <= 0:
-        raise ValueError("flow-step periods and budgets must be positive")
     if variant not in FLOW_STEP_VARIANTS or not 0 <= step_ms < scans:
         raise ValueError("invalid flow-step variant or step index")
-    cap = np.full(scans, 680.0 if variant == "fixed40" else 510.0)
-    if variant not in ("fixed30", "fixed40"):
-        cap[step_ms:] = 680.0
     g = PLANT["g"]
+    state = FlowStep(variant, g, track_ms=track_ms, rise_ms=rise_ms, recovery_ms=recovery_ms,
+                     pressure_flow_rise_time_ms=pressure_flow_rise_time_ms, pump_max=pump_max,
+                     max_recoveries=max_recoveries, recovery_scans=recovery_scans, stable_scans=stable_scans)
+    cap = np.full(scans, pump_max * (0.4 if variant == "fixed40" else 0.3))
+    if variant not in ("fixed30", "fixed40"):
+        cap[step_ms:] = pump_max * 0.4
     ctrl = PushController(push_min=60.0, kq=2.0, ksys=3.8, kp=0.6, ki=4.0, ilim=0.5,
                           out_max=cap[0] / g, relief=-300.0 / g, fix=True, notch=46.0)
     ctrl.ref = ctrl.tgt = ctrl.latched = ctrl.prev_ref = 15.0
     ctrl.dl = [15.0] * ctrl.nd
     plant = TogglePlant(rec, **plant_kw)
-    state = None
-    if variant in ("rise", "track", "full"):
-        state = FlowStep(variant, g, rise_ms=rise_ms, track_ms=track_ms, recovery_ms=recovery_ms,
-                         max_recoveries=max_recoveries, recovery_scans=recovery_scans, stable_scans=stable_scans)
+    protected = variant in ("rise", "track", "full") and state.rise_step > 0
     pressure, rpm, tracking = np.zeros((3, scans))
     pushing, braking = np.zeros((2, scans), dtype=bool)
     for k in range(scans):
         ctrl.omax = float(cap[k]) / g
         pm = plant.meas()
-        if state:
+        if protected:
             rpm[k] = state.step(ctrl, 120.0, pm)
             tracking[k] = max(0.0, state.term)
         else:
@@ -1354,7 +1387,8 @@ def run_flow_step(rec, plant_kw, step_ms, variant, *, rise_ms, track_ms, recover
                 retries=len(entries), rejoin=entries[entries >= step_ms])
 
 
-def flow_step_failures(row, legacy, step, variant, *, rise_ms, recovery_ms, track_ms):
+def flow_step_failures(row, legacy, step, variant, *, track_ms=12, rise_ms=None, recovery_ms=None,
+                       pressure_flow_rise_time_ms=None, pump_max=1700.0):
     """Absolute gates for all rows, paired gates for modified trajectories only."""
     failed = []
     if row["ripple500"] is None:
@@ -1367,15 +1401,16 @@ def flow_step_failures(row, legacy, step, variant, *, rise_ms, recovery_ms, trac
     rpm = row["rpm"]
     if np.any(rpm > row["raw_cap_rpm"] + 1e-3) or np.any(rpm < -300.0 - 1e-3):
         failed.append("cap")
-    if variant in ("rise", "track", "full"):
+    rise_step, recovery_step = _flow_step_rpm_steps(pump_max, pressure_flow_rise_time_ms, rise_ms, recovery_ms)
+    if variant in ("rise", "track", "full") and rise_step > 0:
         if any(not np.array_equal(row[k][:step], legacy[k][:step]) for k in ("rpm", "pressure", "pushing")):
             failed.append("prefix")
-        if step and rpm[step] > max(0, rpm[step - 1]) + 170 / rise_ms + 1e-3:
+        if step and rpm[step] > max(0, rpm[step - 1]) + rise_step + 1e-3:
             failed.append("rise")
         if np.any(row["positive_tracking"][row["braking"]]):
             failed.append("braking")
         idx = row["rejoin"]
-        if variant == "full" and np.any(rpm[idx] > np.maximum(0, rpm[idx - 1]) + 170 / recovery_ms + 1e-3):
+        if variant == "full" and np.any(rpm[idx] > np.maximum(0, rpm[idx - 1]) + recovery_step + 1e-3):
             failed.append("rejoin")
         for key, eps in (("t100", 0), ("peak", 1e-6), ("s2", 0), ("ripple500", 1e-6)):
             if row[key] is None or legacy[key] is None or row[key] > legacy[key] + eps:
@@ -1385,21 +1420,37 @@ def flow_step_failures(row, legacy, step, variant, *, rise_ms, recovery_ms, trac
 
 def cmd_toggle_step(args):
     """Keep failed results visible, including the fixed 30% control."""
+    full_scale_ms = args.pressure_flow_rise_time_ms
+    if full_scale_ms is not None and (args.sweep or args.rise_ms is not None or args.recovery_ms is not None):
+        raise SystemExit("parameter 48 cannot be combined with a historical sweep or rise/recovery times")
+    if args.servo_acc_rpm_s is not None and (not math.isfinite(args.servo_acc_rpm_s) or args.servo_acc_rpm_s < 0):
+        raise SystemExit("servo acceleration must be finite and nonnegative")
+
     PLANT["g"] = 1000.0 / (50.0 * 0.95)
     rec = toggle_record(args.csv, 120, 15)
     plants = toggle_robust()
     plants.sort(key=lambda pair: pair[0] not in ("nominal", "load +8%"))
+    if args.servo_acc_rpm_s is not None:
+        plant = dict(PLANT, servo_acc_rpm_s=args.servo_acc_rpm_s)
+        plants = [(label, dict(kw, plant=plant)) for label, kw in plants]
     baseline = {}
     for label, kw in plants:
         for step in args.step_ms:
-            baseline[label, step] = run_flow_step(rec, kw, step, "legacy", rise_ms=args.rise_ms,
-                                                  track_ms=args.track_ms, recovery_ms=args.recovery_ms)
+            baseline[label, step] = run_flow_step(rec, kw, step, "legacy", pump_max=args.pump_max)
 
     def evaluate(variant, times, budget):
-        rise, track, recovery = times
         count, duration, stable = budget
-        config = dict(rise_ms=rise, track_ms=track, recovery_ms=recovery)
-        desc = f"{variant} ms={rise}/{track}/{recovery} budget={count}/{duration}/{stable}"
+        config = dict(pump_max=args.pump_max)
+        if times is None:
+            config.update(pressure_flow_rise_time_ms=full_scale_ms, track_ms=args.track_ms)
+            desc = f"{variant} parameter48={full_scale_ms:g}ms pump_max={args.pump_max:g}rpm track={args.track_ms}ms"
+        else:
+            rise, track, recovery = times
+            config.update(rise_ms=rise, track_ms=track, recovery_ms=recovery)
+            desc = f"{variant} ms={rise}/{track}/{recovery}"
+        desc += f" budget={count}/{duration}/{stable}"
+        if args.servo_acc_rpm_s is not None:
+            desc += f" servo_acc={args.servo_acc_rpm_s:g}rpm/s"
         worst = {}
         failures = set()
         for label, kw in plants:
@@ -1427,13 +1478,21 @@ def cmd_toggle_step(args):
         protected = not failures.intersection(("prefix", "rise", "braking", "rejoin", "cap"))
         return (not protected, *(worst[k][0] for k in ("events", "t100", "peak", "ripple500"))), not failures
 
-    defaults = (args.max_recoveries, args.recovery_scans, args.stable_scans)
+    defaults = _flow_step_budget(full_scale_ms, (args.max_recoveries, args.recovery_scans, args.stable_scans))
+    if full_scale_ms is not None:
+        results = [evaluate(variant, None, defaults)[1] for variant in args.variants]
+        if not all(results):
+            raise SystemExit(1)
+        return
+
     candidates = []
     all_passed = True
+    rise_ms = 80 if args.rise_ms is None else args.rise_ms
+    recovery_ms = 80 if args.recovery_ms is None else args.recovery_ms
     for variant in args.variants:
-        rises = (20, 40, 80) if args.sweep and variant in ("rise", "track", "full") else (args.rise_ms,)
+        rises = (20, 40, 80) if args.sweep and variant in ("rise", "track", "full") else (rise_ms,)
         tracks = (6, 12, 24) if args.sweep and variant in ("track", "full") else (args.track_ms,)
-        recoveries = (20, 40, 80) if args.sweep and variant == "full" else (args.recovery_ms,)
+        recoveries = (20, 40, 80) if args.sweep and variant == "full" else (recovery_ms,)
         for times in product(rises, tracks, recoveries):
             score, passed = evaluate(variant, times, defaults)
             all_passed &= passed
@@ -1649,12 +1708,16 @@ def main():
     p.add_argument("--step-ms", nargs="+", type=int, default=[229, 331])
     p.add_argument("--variants", nargs="+", choices=FLOW_STEP_VARIANTS, default=FLOW_STEP_VARIANTS)
     p.add_argument("--sweep", action="store_true", help="screen rise, tracking, recovery and budget combinations")
-    p.add_argument("--rise-ms", type=int, default=80)
+    p.add_argument("--pressure-flow-rise-time-ms", type=float,
+                   help="parameter 48, 0 to full pressure-mode flow [ms]; 0 disables the transition")
+    p.add_argument("--pump-max", type=float, default=1700.0, help="full pressure-mode pump speed [rpm]")
+    p.add_argument("--servo-acc-rpm-s", type=float, help="override the plant servo acceleration limit [rpm/s]")
+    p.add_argument("--rise-ms", type=int, help="historical rise time for a 170 rpm step [ms], default 80")
     p.add_argument("--track-ms", type=int, default=12)
-    p.add_argument("--recovery-ms", type=int, default=80)
-    p.add_argument("--max-recoveries", type=int, default=2)
-    p.add_argument("--recovery-scans", type=int, default=500)
-    p.add_argument("--stable-scans", type=int, default=50)
+    p.add_argument("--recovery-ms", type=int, help="historical recovery time for a 170 rpm step [ms], default 80")
+    p.add_argument("--max-recoveries", type=int, help="default 8 for parameter 48 and 2 for historical trials")
+    p.add_argument("--recovery-scans", type=int, help="default 750 for parameter 48 and 500 for historical trials")
+    p.add_argument("--stable-scans", type=int, help="default 50")
     p.set_defaults(func=cmd_toggle_step)
 
     p = sub.add_parser("stall", help="1210 loaded inject stall, pressure-limit braking point (spec 2026-12-10)")
