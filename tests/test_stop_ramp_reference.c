@@ -362,6 +362,129 @@ static void test_abort_clears_latch(void)
     ASSERT_TRUE(!fb._isStopping, "abort: stop state cleared");
 }
 
+/* 距离约束（spec §4.2）：位置段，v0 40，Stop 400 ms，参数 49 = 140，τ = 20 ms。
+ * 基本斜坡 T = 0.4 × 40 / 140 s，规划减速度 350 mm/s²。 */
+static void start_position_stop(HYD_MotionControlFB* fb, HYD_REAL stopRef,
+                                HYD_EndConditionType end, HYD_REAL target, HYD_REAL v0)
+{
+    HYD_MotionSegment seg = seg_direct(HYD_MODE_POSITION, end, 240.0f, target);
+
+    init_direct(fb, stopRef);
+    start_and_stop(fb, &seg, v0, 400.0f);
+}
+
+/* 连续绝对位置：段 planner POSITION_BASED、maxDeceleration 400；上下文同
+ * tests/test_toggle_flow_percent_integration.c:68-82 的 make_context（EXTEND，flowPercent 0）。 */
+static void start_contabs_stop(HYD_MotionControlFB* fb, HYD_REAL target,
+                               HYD_REAL endVelocity, HYD_REAL v0)
+{
+    HYD_MotionSegment seg = seg_direct(HYD_MODE_POSITION, HYD_END_POSITION, 240.0f, target);
+    HYD_ContinuousAbsoluteContext ctx;
+
+    seg.planner = HYD_PLANNER_POSITION_BASED;
+    seg.maxDeceleration = 400.0f;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.valid = true;
+    ctx.phase = HYD_CONTABS_PHASE_APPROACH;
+    ctx.targetPosition = target;
+    ctx.sustainVelocity = endVelocity;
+    ctx.adaptEndVelEnabled = true;
+    ctx.approachDirection = HYD_DIRECTION_EXTEND;
+    ctx.sustainDirection = HYD_DIRECTION_EXTEND;
+    ctx.flowPercent = 0.0f;
+
+    init_direct(fb, 140.0f);
+    ASSERT_TRUE(HYD_MotionControlFB_StartDirectCommand(fb, HYD_DIRECT_CMD_MOVE_CONTINUOUS_ABSOLUTE,
+                                                       &seg, &ctx, HYD_BUFFER_MODE_ABORT, 0.0) ==
+                    HYD_DIRECT_START_STARTED,
+                "contabs: direct command started");
+    fb->AXIS_REF.timestamp = 0.001;
+    HYD_MotionControlFB_Cycle(fb);
+    fb->STATE.plannedVelocity = v0;
+    ASSERT_TRUE(HYD_MotionControlFB_Stop(fb, fb->AXIS_REF.timestamp, 400.0f),
+                "contabs: stop admitted");
+}
+
+/* 目标很远：约束不生效，基本斜坡 */
+static void test_distance_far_target_unconstrained(void)
+{
+    HYD_MotionControlFB fb;
+
+    start_position_stop(&fb, 140.0f, HYD_END_POSITION, 600.0f, 40.0f);
+    ASSERT_NEAR(planned_after(&fb, 30, 0.0f), 29.5f, VTOL, "far target: scan 30 = 29.5");
+}
+
+/* 目标 2 mm：s_avail = 1.2，a_dist = 666.7 > 350，T = 40 / 666.7 = 60 ms */
+static void test_distance_constraint_shortens(void)
+{
+    HYD_MotionControlFB fb;
+
+    start_position_stop(&fb, 140.0f, HYD_END_POSITION, 102.0f, 40.0f);
+    ASSERT_NEAR(planned_after(&fb, 30, 0.0f), 20.0f, VTOL, "distance shortens: scan 30 = 20.0");
+    /* 完成拍会清零锁存值，所以在归零之前读。 */
+    ASSERT_NEAR(fb._stopRampSeconds, 0.060f, 1e-4f, "distance shortens: T = 0.060 s");
+    ASSERT_TRUE(fabs(planned_after(&fb, 30, 0.0f)) < VTOL, "distance shortens: scan 60 = 0");
+}
+
+/* 目标 0.5 mm < v0 × τ = 0.8 mm：T = 0，当拍撤流；实测未停稳前不报 DONE */
+static void test_distance_inside_lag_cuts_now(void)
+{
+    HYD_MotionControlFB fb;
+
+    start_position_stop(&fb, 140.0f, HYD_END_POSITION, 100.5f, 40.0f);
+    ASSERT_TRUE(planned_after(&fb, 1, 40.0f) == 0.0f, "inside lag: scan 1 = 0");
+    ASSERT_TRUE(fb._isStopping && !HYD_MotionControlFB_IsDone(&fb),
+                "inside lag: Stop pending while measured is 40 mm/s");
+
+    (void)planned_after(&fb, 1, 0.0f);
+    ASSERT_TRUE(HYD_MotionControlFB_IsDone(&fb), "inside lag: DONE once measured settles");
+}
+
+/* END_MANUAL：目标位置不是停车判据，无距离约束 */
+static void test_distance_skips_manual_end(void)
+{
+    HYD_MotionControlFB fb;
+
+    start_position_stop(&fb, 140.0f, HYD_END_MANUAL, 100.5f, 40.0f);
+    ASSERT_NEAR(planned_after(&fb, 1, 0.0f), 39.65f, VTOL, "manual end: scan 1 = 39.65");
+}
+
+/* 规划速度与驱动方向相反：v0_d ≤ 0，无距离约束 */
+static void test_distance_skips_reverse_motion(void)
+{
+    HYD_MotionControlFB fb;
+
+    start_position_stop(&fb, 140.0f, HYD_END_POSITION, 100.5f, -40.0f);
+    ASSERT_NEAR(planned_after(&fb, 1, 0.0f), -39.65f, VTOL, "reverse motion: scan 1 = -39.65");
+}
+
+/* 连续绝对：v_end = 上下文已存的 crossingVelocity 20，a_dist = 500，T = 80 ms */
+static void test_distance_uses_stored_crossing(void)
+{
+    HYD_MotionControlFB fb;
+
+    start_contabs_stop(&fb, 102.0f, 20.0f, 40.0f);
+    ASSERT_NEAR(planned_after(&fb, 30, 0.0f), 25.0f, VTOL, "stored crossing: scan 30 = 25.0");
+}
+
+/* 终点速度 50 > v0 40：约束不生效 */
+static void test_distance_skips_end_above_v0(void)
+{
+    HYD_MotionControlFB fb;
+
+    start_contabs_stop(&fb, 102.0f, 50.0f, 40.0f);
+    ASSERT_NEAR(planned_after(&fb, 30, 0.0f), 29.5f, VTOL, "end above v0: scan 30 = 29.5");
+}
+
+/* 参数 49 = 0：不锁存，今天的公式 T = 0.4 × 40 / 240 */
+static void test_distance_off_when_param_zero(void)
+{
+    HYD_MotionControlFB fb;
+
+    start_position_stop(&fb, 0.0f, HYD_END_POSITION, 100.5f, 40.0f);
+    ASSERT_NEAR(planned_after(&fb, 1, 0.0f), 39.4f, VTOL, "param off: scan 1 = 39.4");
+}
+
 int main(void)
 {
     test_param_off_is_legacy();
@@ -375,6 +498,14 @@ int main(void)
     test_pressure_stop_not_latched();
     test_second_stop_relatches();
     test_abort_clears_latch();
+    test_distance_far_target_unconstrained();
+    test_distance_constraint_shortens();
+    test_distance_inside_lag_cuts_now();
+    test_distance_skips_manual_end();
+    test_distance_skips_reverse_motion();
+    test_distance_uses_stored_crossing();
+    test_distance_skips_end_above_v0();
+    test_distance_off_when_param_zero();
 
     printf("stop ramp reference: %d/%d passed\n", tests_passed, tests_run);
     return (tests_run == tests_passed) ? 0 : 1;

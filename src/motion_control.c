@@ -56,7 +56,9 @@ static void HYD_ClearContinuousAbsoluteContext(HYD_ContinuousAbsoluteContext* ct
 static void HYD_CopyContinuousAbsoluteContext(HYD_ContinuousAbsoluteContext* dst,
                                               const HYD_ContinuousAbsoluteContext* src);
 static HYD_REAL HYD_ResolveFlowPercentBase(const HYD_MotionControlFB* fb);
-static void HYD_LatchStopRamp(HYD_MotionControlFB* fb);
+static void HYD_LatchStopRamp(HYD_MotionControlFB* fb,
+                              HYD_BOOL contextValid,
+                              HYD_REAL contextCrossingVelocity);
 static HYD_BOOL HYD_PrimeSegmentControllers(HYD_MotionControlFB* fb,
                                             const HYD_MotionSegment* segment,
                                             HYD_TIME timestamp,
@@ -2421,6 +2423,8 @@ static HYD_BOOL HYD_MotionControlFB_ConsumePendingCommand(HYD_MotionControlFB* f
     HYD_UINT segmentIndex;
     HYD_TIME timestamp;
     HYD_FbState effectiveState;
+    HYD_BOOL ctxValid;
+    HYD_REAL ctxCrossing;
 
     if (processedCommand != NULL) {
         *processedCommand = HYD_CMD_NONE;
@@ -2478,6 +2482,9 @@ static HYD_BOOL HYD_MotionControlFB_ConsumePendingCommand(HYD_MotionControlFB* f
             fb->_recipeBatchId++;
             fb->_directOwnerTicket = (uint16_t)fb->_executionId;
             fb->_directOwnerKind = HYD_DIRECT_CMD_STOP;
+            /* Read before the clear: the Stop latch bounds the ramp by this end velocity. */
+            ctxValid = fb->_directContinuousAbsolute.valid;
+            ctxCrossing = fb->_directContinuousAbsolute.crossingVelocity;
             HYD_ClearContinuousAbsoluteContext(&fb->_directContinuousAbsolute);
             fb->_directSessionState = HYD_DIRECT_SESSION_STOPPING;
             fb->_isStopping = true;
@@ -2492,7 +2499,7 @@ static HYD_BOOL HYD_MotionControlFB_ConsumePendingCommand(HYD_MotionControlFB* f
                     fb->_stopStartVel = fb->STATE.plannedVelocity;
                 }
             }
-            HYD_LatchStopRamp(fb);
+            HYD_LatchStopRamp(fb, ctxValid, ctxCrossing);
             return true;
         case HYD_CMD_HOLD:
             HYD_EnterHoldNow(fb, timestamp);
@@ -3588,8 +3595,11 @@ HYD_TIME HYD_ResolveStopRampSeconds(HYD_REAL startMagnitude,
 }
 
 /* Stop 入口按参考速度锁存斜坡时长（spec 2026-12-19 §4.2）。任何一步不满足就不锁存，
- * 运行分支走逐拍公式。 */
-static void HYD_LatchStopRamp(HYD_MotionControlFB* fb) {
+ * 运行分支走逐拍公式。contextValid / contextCrossingVelocity 是清除前读出的连续绝对
+ * 上下文，位置段据此按剩余距离和终点速度加下限。 */
+static void HYD_LatchStopRamp(HYD_MotionControlFB* fb,
+                              HYD_BOOL contextValid,
+                              HYD_REAL contextCrossingVelocity) {
     const HYD_MotionSegment* segment = &fb->_activeSegment;
     HYD_REAL stopMs;
     HYD_TIME tDec;
@@ -3602,6 +3612,11 @@ static void HYD_LatchStopRamp(HYD_MotionControlFB* fb) {
     HYD_DiagnosticCode code = HYD_DIAG_CODE_NONE;
     HYD_MotionDirection direction;
     HYD_TIME rampSeconds;
+    HYD_REAL sRem;
+    HYD_REAL v0d;
+    HYD_REAL vEnd;
+    HYD_REAL sAvail;
+    HYD_REAL aDist;
 
     fb->_stopRampLatched = false;
     fb->_stopRampSeconds = 0.0f;
@@ -3636,6 +3651,24 @@ static void HYD_LatchStopRamp(HYD_MotionControlFB* fb) {
         return;
     }
     rampSeconds = HYD_ResolveStopRampSeconds(v0, vRef, tDec);
+    /* 距离约束：只对朝目标运动的 END_POSITION 位置段；到达目标时指令不低于终点速度，
+     * 滞后余量内（s_avail <= 0）当拍撤流。 */
+    if (segment->mode == HYD_MODE_POSITION && segment->endCondition == HYD_END_POSITION) {
+        sRem = HYD_ProjectOnDriveDirection(fb, segment->targetPosition - fb->AXIS_REF.position);
+        v0d = HYD_ProjectOnDriveDirection(fb, fb->_stopStartVel);
+        vEnd = contextValid ? HYD_ClampReal(fabs(contextCrossingVelocity), 0.0f, vSeg) : 0.0f;
+        if (sRem > 0.0f && v0d > vEnd) {
+            sAvail = sRem - v0d * fb->_params.responseDelayMs * 0.001f;
+            if (sAvail <= 0.0f) {
+                rampSeconds = 0.0;
+            } else {
+                aDist = (v0d * v0d - vEnd * vEnd) / (2.0f * sAvail);
+                if (aDist > vRef / tDec) {
+                    rampSeconds = HYD_MotionUtils_MinReal(rampSeconds, v0d / aDist);
+                }
+            }
+        }
+    }
     if (isfinite(rampSeconds) && rampSeconds >= 0.0) {
         fb->_stopRampSeconds = rampSeconds;
         fb->_stopRampLatched = true;
