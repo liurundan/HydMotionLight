@@ -162,7 +162,7 @@
 1. [FB_HydAxis 初始化](../iec/FB_HydAxis.st#L379)识别机型 105，配置[曲肘几何](../iec/FB_HydAxis.st#L279)、伸出/缩回面积 3350/4800 mm²、泵 50 mL/rev、1700 rpm，[默认效率 0.95](../iec/FB_HydAxis.st#L312)。[控制器参数 25](../iec/FB_HydAxis.st#L202) 中的 [2 表示 PI](../include/common_types.h#L221)。它选择压力控制策略。
 2. [位置段流量百分比默认开启](../iec/FB_HydAxis.st#L91)。[锁存条件和速度换算](../iec/FB_HydAxis.st#L604)表明，曲肘位置段向 `MoveContinuousAbsolute` 传 `PUMPFLOWPERCENT` 和 `rVelContAbs`。前者给出流量档，后者取 [`rToggleVelCap=700`](../iec/FB_HydAxis.st#L184)。`stHydAxisRef.rMaxSpeed` 走直压轴分支。现场 140 mm/s 的外部设定可能还影响工艺层，但这条路径没有直接把它写进分母。CSV 未记录 `bFlowPctSeg`，第 3 节用两个分母进行反证。
 3. [运动接口](../src/motion_interface.c#L2328)把 `VELOCITY` 写入[位置段最大速度](../src/motion_interface.c#L174)。[运行时](../src/motion_control.c#L2980)先按百分比和换段斜率限流，再按当前位置、面积和曲肘速比[回算可实现的模板规划速度](../src/motion_control.c#L3022)。因此实际形成的规划速度远小于段上限。两版之间 `motion_planner.c`、`actuation_mapper.c`、`toggle_kinematics.c` 均无变化。
-4. [普通 Stop](../iec/FB_HydAxis.st#L740)传入 `uiDec`。[C 核心接收 Stop](../src/motion_control.c#L2484)时清除连续运动上下文，位置段保存 `STATE.plannedVelocity` 为 `_stopStartVel`。此量与传感器实测速度、终点速度都不同。随后[动态时间函数](../src/motion_control.c#L3577)和[停止分支](../src/motion_control.c#L3950)计算速度幅值，再通过[模板速度到泵的映射](../src/motion_control.c#L3552)及保护限幅输出。
+4. [普通 Stop](../iec/FB_HydAxis.st#L740)传入 `uiDec`。[C 核心接收 Stop](../src/motion_control.c#L2484)时清除连续运动上下文，位置段保存 `STATE.plannedVelocity` 为 `_stopStartVel`。此量与传感器实测速度、终点速度都不同。随后[动态时间函数](../src/motion_control.c#L3577)和[停止分支](../src/motion_control.c#L3956)计算速度幅值，再通过[模板速度到泵的映射](../src/motion_control.c#L3552)及保护限幅输出。
 
 对本次有效参数，设 `v₀` 为停车起始规划速度幅值，`T设` 为 400 ms，`V段` 为 700 mm/s。
 
@@ -176,7 +176,7 @@
 
 ### 2.3 为什么不先调整 PI、限压和关阀
 
-[参数 48 的高压流量上升限制](../src/motion_control.c#L4018)要求压力闭环且未进入 Stop。模式 1 仍经过[运动段限压器](../src/motion_control.c#L3897)，[制动交接](../src/output_limiter.c#L141)还要求参数 46、有效 Kq 等为正。仅由 PI 类型不能推断限压器是否介入。两份 CSV 在 Y0 上升到 Stop 前，压力设定减实际压力的最小值分别为 14.98、15.27 bar。Stop 当拍调试目标清零，不能据此断言实际段限压也清零。
+[参数 48 的高压流量上升限制](../src/motion_control.c#L4024)要求压力闭环且未进入 Stop。模式 1 仍经过[运动段限压器](../src/motion_control.c#L3903)，[制动交接](../src/output_limiter.c#L141)还要求参数 46、有效 Kq 等为正。仅由 PI 类型不能推断限压器是否介入。两份 CSV 在 Y0 上升到 Stop 前，压力设定减实际压力的最小值分别为 14.98、15.27 bar。Stop 当拍调试目标清零，不能据此断言实际段限压也清零。
 
 现场缺少 46/47、有效限压与接管标志。按默认关闭制动交接回放，运动段限压未接管，且早于这些改动的 `f820f39` 已能逐拍重现新版泵指令。现有证据足以把普通 Stop 缩时列为首要软件原因。另见 [12 月 14 日点动规格](2026-12-14-clamp-jog-smooth-stop-spec.md)，其中是另一批数据，本次单位、段号和 400 ms 均重新按 1218 记录核实。
 
@@ -220,7 +220,7 @@
 ### 4.1 先校正普通点动 Stop 的减速标尺
 
 - Stop 入口锁存斜坡时长 `T = T设 × min(1, v₀ / V_ref)`，参考速度 `V_ref = min(段速度, 参数 49, 泵满流量模板速度)`，泵满流量模板速度按当前位置与方向换算；曲肘轴由 `FB_HydAxis` 把 `rMaxSpeed`（105 锁模轴 140 mm/s）写入参数 49，只在 Stop 内生效，运行段不变。
-- `HYD_END_POSITION` 位置段且规划速度朝目标时，再按剩余目标距离、响应滞后（参数 35）和上下文终点速度加下限，保证到达目标时指令速度不超过该段终点速度、不越过段目标；滞后余量内当拍撤流。
+- `HYD_END_POSITION` 位置段且规划速度朝目标时，再按剩余目标距离、响应滞后（参数 35）和上下文终点速度加下限，保证到达目标时指令速度不超过该段终点速度、不越过段目标；但斜坡以参数 49 = 0 的旧斜坡为下限，不比改动前更急，滞后余量内即取旧斜坡。
 - 参数 49 = 0（库默认）时不锁存，逐拍与改动前相同，可随时回退；压力段也不锁存。
 - [1208 防拖尾用例](../tests/test_stop_decel_1208_replay.c)的起始规划速度 1 mm/s、段速度 240 mm/s、减速设定 200 ms 仍应在一拍内撤销极小请求，并等待实际速度收敛。避免全局恢复固定 400 ms，也不要全局加固定最短时间。
 
@@ -247,7 +247,7 @@
 
 ### 4.2 准确识别停稳，分开处理再次启动
 
-[Stop 完成逻辑](../src/motion_control.c#L3680)使用指令小于 0.001 mm/s 和当拍实速绝对值小于 0.01 mm/s 的组合条件，见[阈值](../include/hyd_config.h#L359)。保留通用完成位的命令语义，在点动工艺层另验泵实际零速、速度在标定噪声带内持续稳定、电子尺窗口无明显反向趋势。停稳监测不得拖延既有安全动作，禁止自动补推或重放旧按键。若停后仍回退，结合同步的阀芯或阀电流、两腔压力和驱动器转矩查保持能力。
+[Stop 完成逻辑](../src/motion_control.c#L3686)使用指令小于 0.001 mm/s 和当拍实速绝对值小于 0.01 mm/s 的组合条件，见[阈值](../include/hyd_config.h#L359)。保留通用完成位的命令语义，在点动工艺层另验泵实际零速、速度在标定噪声带内持续稳定、电子尺窗口无明显反向趋势。停稳监测不得拖延既有安全动作，禁止自动补推或重放旧按键。若停后仍回退，结合同步的阀芯或阀电流、两腔压力和驱动器转矩查保持能力。
 
 启动先用相同初始压力和位置单独复测，记录从 Y0 到建压峰、首个可靠位移、速度峰与振动。在停车改善后仍有独立启动冲击时，再分别验证建压阶段流量上升率和 30→100 档切换，不将起步、停车和 PI 整定捆绑修改。
 

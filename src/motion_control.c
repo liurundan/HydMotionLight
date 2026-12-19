@@ -3612,6 +3612,7 @@ static void HYD_LatchStopRamp(HYD_MotionControlFB* fb,
     HYD_DiagnosticCode code = HYD_DIAG_CODE_NONE;
     HYD_MotionDirection direction;
     HYD_TIME rampSeconds;
+    HYD_TIME legacySeconds;
     HYD_REAL sRem;
     HYD_REAL v0d;
     HYD_REAL vEnd;
@@ -3651,10 +3652,10 @@ static void HYD_LatchStopRamp(HYD_MotionControlFB* fb,
         return;
     }
     /* v0 ≥ V_ref 直接用满 T_dec（§4.2），不经 v0 / V_ref：V_ref 极小时该比值上溢，
-     * HYD_ResolveStopRampSeconds 会返回 0 而当拍撤流。 */
+     * HYD_ResolveStopRampSeconds 会返回 0。 */
     rampSeconds = (v0 >= vRef) ? tDec : HYD_ResolveStopRampSeconds(v0, vRef, tDec);
     /* 距离约束：只对朝目标运动的 END_POSITION 位置段；到达目标时指令不超过终点速度，
-     * 滞后余量内（s_avail <= 0）当拍撤流。 */
+     * 滞后余量内（s_avail <= 0）先置 0，再由下面的下限抬到旧斜坡。 */
     if (segment->mode == HYD_MODE_POSITION && segment->endCondition == HYD_END_POSITION) {
         sRem = HYD_ProjectOnDriveDirection(fb, segment->targetPosition - fb->AXIS_REF.position);
         v0d = HYD_ProjectOnDriveDirection(fb, fb->_stopStartVel);
@@ -3670,6 +3671,11 @@ static void HYD_LatchStopRamp(HYD_MotionControlFB* fb,
                 }
             }
         }
+    }
+    /* 下限：不比参数 49 = 0 的旧斜坡更急（用户 2026-12-19 决定）。 */
+    legacySeconds = HYD_ResolveStopRampSeconds(v0, vSeg, tDec);
+    if (rampSeconds < legacySeconds) {
+        rampSeconds = legacySeconds;
     }
     if (isfinite(rampSeconds) && rampSeconds >= 0.0) {
         fb->_stopRampSeconds = rampSeconds;

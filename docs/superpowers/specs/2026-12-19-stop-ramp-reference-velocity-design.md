@@ -30,7 +30,7 @@ Stop 斜坡的减速度不再由段速度（曲肘百分比模式下是 700 mm/s
 
 1. 正常点动松键时撤流平缓：减速度由轴实际可达速度决定。
 2. 保留极低速 Stop 的快速归零。
-3. 位置段 Stop 不越过段目标：到达目标时的速度不超过该段终点速度。
+3. 位置段 Stop 不越过段目标：到达目标时的速度不超过该段终点速度（不比参数 49 = 0 更急的前提下）。
 4. 参数 49 = 0 时逐拍行为与今天完全相同，可随时回退。
 
 **非目标**
@@ -99,7 +99,7 @@ latched = FALSE; T = 0
 if (param49 > 0 且 mode 为 POSITION 或 SPEED_RAMP):
     stopMs = _stopDeceleration > 0 ? _stopDeceleration
            : (segment.maxDeceleration > 0 ? segment.maxDeceleration : segment.maxAcceleration)
-    Tdec   = HYD_MotionTimeMsToSeconds(stopMs)      /* 秒；stopMs <= 0 时为 0 */
+    Tdec   = HYD_MotionTimeMsToSeconds(stopMs)      /* 秒；时间未配置时为归一化后的 100 ms */
     v0     = |_stopStartVel|
     Vref   = |segment.maxVelocity|                   /* 仅当有限且 > 0 */
     Vref   = min(Vref, param49)
@@ -114,10 +114,11 @@ if (param49 > 0 且 mode 为 POSITION 或 SPEED_RAMP):
             v_end = ctxValid ? clamp(|ctxCrossing|, 0, |segment.maxVelocity|) : 0
             if s_rem > 0 且 v0_d > v_end:                    /* 只约束"正向目标运动" */
                 s_avail = s_rem − v0_d × τ                   /* τ = _params.responseDelayMs × 0.001 */
-                if s_avail <= 0:  T = 0                      /* 当拍撤流 */
+                if s_avail <= 0:  T = 0                      /* 随后被下限抬到旧斜坡 */
                 else:
                     a_dist = (v0_d² − v_end²) / (2 × s_avail)
                     if a_dist > Vref / Tdec:  T = min(T, v0_d / a_dist)
+        T = max(T, HYD_ResolveStopRampSeconds(v0, |segment.maxVelocity|, Tdec))   /* 下限：不比参数 49 = 0 更急（用户 2026-12-19） */
         if isfinite(T) 且 T >= 0:  latched = TRUE; _stopRampSeconds = T
 _stopRampLatched = latched
 ```
@@ -172,9 +173,9 @@ if (decelMag < 0.0f) decelMag = 0.0f;
 | 机构项查询失败（位置超出曲肘区间、机构或增益未配置） | 忽略该项，用其余两项 |
 | 方向为 HOLD | 机构项取伸出 / 缩回两者较小值（保守），不算查询失败 |
 | `v0 = 0` | `T = 0`，当拍为 0（与今天结果相同） |
-| 锁存 `T = 0`（`s_avail ≤ 0` 或 `v0 = 0`） | 当拍撤流；**不能**落进 `rate = 0` 的分支 |
+| 锁存 `T = 0`（只在 `v0 = 0` 时） | 当拍为 0；**不能**落进 `rate = 0` 的分支。`s_avail ≤ 0` 不再给 0，而取下限（参数 49 = 0 的旧斜坡） |
 | `τ = 0` | `s_avail = s_rem` |
-| `T` 小于一个控制周期 | 允许；本拍或下一拍归零 |
+| `T` 小于一个控制周期 | 允许（只在旧斜坡本身也小于一个周期时，如极低速 Stop）；本拍或下一拍归零 |
 | 速度段（MoveVelocity） | 只有基本斜坡，无距离约束 |
 | 速度段以位置结束 | 无距离约束，基本斜坡（比今天长） |
 | 位置段但 `endCondition` 不是 `HYD_END_POSITION` | 无距离约束（目标位置不是停车判据） |
@@ -194,7 +195,7 @@ if (decelMag < 0.0f) decelMag = 0.0f;
 | 39 | 7.58 | 100 | 14.29 | 90（机构项） | 9 ms | 64 ms | 0.37 / 0.06 mm | 约 1.2 mm |
 | 33 | 34.76 | 100 | 52.79 | 140 | 31 ms | 140 ms（距离约束） | 2.32 / 0.81 mm | 约 4.4 mm |
 | 1 | 301.03 | 30 | 40.03 | 140 | 23 ms | 111 ms（距离约束） | 3.39 / 0.53 mm | 约 4.1 mm |
-| 2 | 298.11 | 30 | 32.74 | 140 | 19 ms | 0 ms（滞后余量内） | 1.45 / 0.08 mm | 约 1.6 mm |
+| 2 | 298.11 | 30 | 32.74 | 140 | 19 ms | 19 ms（下限 = 旧斜坡） | 1.45 / 0.08 mm | 约 1.6 mm |
 
 - 第 1、2、33 次的距离约束只在点动的终点速度低于 v0 时成立（零终速）。若点动是"保持流量过点"
   （`crossingVelocity` = 段速度），约束不生效，三次改用基本斜坡：约 114、94、151 ms。
@@ -265,7 +266,7 @@ if (decelMag < 0.0f) decelMag = 0.0f;
 其余取舍：
 
 - 急停不单独区分：它走同一路径，撤流变长但不超过配置的 100 ms。
-- `s_avail ≤ 0` 时当拍撤流，而不是退回基本斜坡。
+- 距离约束以参数 49 = 0 的旧斜坡为下限，`s_avail ≤ 0` 时取旧斜坡而不是当拍撤流（用户已确认，见下文第 3 条）。
 - 参数 49 本轮只在 `FB_HydAxis` 对曲肘轴写入；库支持直压轴，但直压轴等验证后再启用。
 - 滞后 `τ` 用现有参数 35，不新增参数；它也影响自动动作的零终速刹车，不建议为此改它。
   实测滞后约 45 ms，因此距离约束会比实测少留约 1～2 mm 余量。
@@ -277,6 +278,9 @@ if (decelMag < 0.0f) decelMag = 0.0f;
 1. 现场 105 锁模轴的 `stHydAxisRef.rMaxSpeed` = 140 mm/s。`FB_HydAxis` 第 0 步据此写参数 49；
    为 0 时不写，功能关闭。
 2. 每轴 FB 预算上限从 3352 B 调到 3360 B。
+3. 距离约束以参数 49 = 0 的旧斜坡为下限：`T = max(T, T_dec × min(1, v0 / |段速度|))`，参数 49
+   不会让任何一次 Stop 比今天更急。代价：目标附近松键时，指令可能以高于终点速度越过目标，
+   但不比今天的版本差。
 
 ## 9. 留给实现者
 

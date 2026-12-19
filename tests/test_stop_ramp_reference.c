@@ -453,16 +453,18 @@ static void test_distance_far_target_unconstrained(void)
     ASSERT_NEAR(planned_after(&fb, 30, 0.0f), 29.5f, VTOL, "far target: scan 30 = 29.5");
 }
 
-/* 目标 2 mm：s_avail = 1.2，a_dist = 666.7 > 350，T = 40 / 666.7 = 60 ms */
+/* 目标 2 mm：s_avail = 1.2，a_dist = 666.7 > 350，距离约束给 60 ms；下限是
+ * 参数 49 = 0 的旧斜坡 0.4 × 40 / 240 = 66.667 ms（600 mm/s²），T 取下限。
+ * 仍比基本斜坡 114.3 ms 短。 */
 static void test_distance_constraint_shortens(void)
 {
     HYD_MotionControlFB fb;
 
     start_position_stop(&fb, 140.0f, HYD_END_POSITION, 102.0f, 40.0f);
-    ASSERT_NEAR(planned_after(&fb, 30, 0.0f), 20.0f, VTOL, "distance shortens: scan 30 = 20.0");
+    ASSERT_NEAR(planned_after(&fb, 30, 0.0f), 22.0f, VTOL, "distance shortens: scan 30 = 22.0");
     /* 完成拍会清零锁存值，所以在归零之前读。 */
-    ASSERT_NEAR(fb._stopRampSeconds, 0.060f, 1e-4f, "distance shortens: T = 0.060 s");
-    ASSERT_TRUE(fabs(planned_after(&fb, 30, 0.0f)) < VTOL, "distance shortens: scan 60 = 0");
+    ASSERT_NEAR(fb._stopRampSeconds, 0.066667f, 1e-4f, "distance shortens: T = 0.066667 s");
+    ASSERT_TRUE(fabs(planned_after(&fb, 37, 0.0f)) < VTOL, "distance shortens: scan 67 = 0");
 }
 
 /* RETRACT（生产中的合模方向）下距离约束生效：105 夹具，τ = 20 ms，目标在缩回方向前方 2 mm。
@@ -498,18 +500,45 @@ static void test_distance_constraint_retract(void)
     ASSERT_NEAR(fb._stopRampSeconds, 0.060f, 1e-4f, "retract: T = 0.060 s");
 }
 
-/* 目标 0.5 mm < v0 × τ = 0.8 mm：T = 0，当拍撤流；实测未停稳前不报 DONE */
-static void test_distance_inside_lag_cuts_now(void)
+/* 目标 0.5 mm < v0 × τ = 0.8 mm：s_avail <= 0，落到下限 0.4 × 40 / 240 = 66.667 ms，
+ * 不当拍撤流；实测未停稳前不报 DONE */
+static void test_distance_inside_lag_floors_at_legacy(void)
 {
     HYD_MotionControlFB fb;
 
     start_position_stop(&fb, 140.0f, HYD_END_POSITION, 100.5f, 40.0f);
-    ASSERT_TRUE(planned_after(&fb, 1, 40.0f) == 0.0f, "inside lag: scan 1 = 0");
+    ASSERT_NEAR(planned_after(&fb, 1, 40.0f), 39.4f, VTOL, "inside lag: scan 1 = 39.4");
     ASSERT_TRUE(fb._isStopping && !HYD_MotionControlFB_IsDone(&fb),
                 "inside lag: Stop pending while measured is 40 mm/s");
+    ASSERT_NEAR(fb._stopRampSeconds, 0.066667f, 1e-4f, "inside lag: T = 0.066667 s");
 
-    (void)planned_after(&fb, 1, 0.0f);
-    ASSERT_TRUE(HYD_MotionControlFB_IsDone(&fb), "inside lag: DONE once measured settles");
+    /* 斜坡 66.667 ms，第 67 拍指令归零；实测已为 0，当拍完成。 */
+    (void)planned_after(&fb, 66, 0.0f);
+    ASSERT_TRUE(HYD_MotionControlFB_IsDone(&fb), "inside lag: DONE once ramp ends and measured settles");
+}
+
+/* 参数 49 = 0 与 140 各用新的 FB 跑一次，返回规划速度首次 < VTOL 的拍号 */
+static int first_zero_scan(HYD_REAL stopRef)
+{
+    HYD_MotionControlFB fb;
+    int scan = 0;
+
+    start_position_stop(&fb, stopRef, HYD_END_POSITION, 100.5f, 40.0f);
+    for (int i = 1; i <= 200 && scan == 0; ++i) {
+        if (fabs(planned_after(&fb, 1, 0.0f)) < VTOL) {
+            scan = i;
+        }
+    }
+    return scan;
+}
+
+/* 下限：参数 49 打开后归零不早于参数 49 = 0（目标在滞后余量内，最严的距离约束） */
+static void test_floor_never_harsher_than_param_off(void)
+{
+    int off = first_zero_scan(0.0f);
+    int on = first_zero_scan(140.0f);
+
+    ASSERT_TRUE(off > 0 && on >= off, "floor: param 49 never reaches zero before param off");
 }
 
 /* END_MANUAL：目标位置不是停车判据，无距离约束 */
@@ -575,7 +604,8 @@ int main(void)
     test_distance_far_target_unconstrained();
     test_distance_constraint_shortens();
     test_distance_constraint_retract();
-    test_distance_inside_lag_cuts_now();
+    test_distance_inside_lag_floors_at_legacy();
+    test_floor_never_harsher_than_param_off();
     test_distance_skips_manual_end();
     test_distance_skips_reverse_motion();
     test_distance_uses_stored_crossing();
