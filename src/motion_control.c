@@ -56,6 +56,7 @@ static void HYD_ClearContinuousAbsoluteContext(HYD_ContinuousAbsoluteContext* ct
 static void HYD_CopyContinuousAbsoluteContext(HYD_ContinuousAbsoluteContext* dst,
                                               const HYD_ContinuousAbsoluteContext* src);
 static HYD_REAL HYD_ResolveFlowPercentBase(const HYD_MotionControlFB* fb);
+static void HYD_LatchStopRamp(HYD_MotionControlFB* fb);
 static HYD_BOOL HYD_PrimeSegmentControllers(HYD_MotionControlFB* fb,
                                             const HYD_MotionSegment* segment,
                                             HYD_TIME timestamp,
@@ -2332,6 +2333,8 @@ static void HYD_AbortNow(HYD_MotionControlFB* fb,
     fb->_simStopStartTick = 0U;
     fb->_stopStartVel = 0.0;
     fb->_stopDeceleration = 0.0;
+    fb->_stopRampLatched = false;
+    fb->_stopRampSeconds = 0.0f;
     HYD_ResetReadyContextPreview(fb);
     HYD_StateReporter_ClearSegmentTag(fb);
     HYD_StateReporter_SetSegmentSource(fb, HYD_SEGMENT_SOURCE_NONE);
@@ -2489,6 +2492,7 @@ static HYD_BOOL HYD_MotionControlFB_ConsumePendingCommand(HYD_MotionControlFB* f
                     fb->_stopStartVel = fb->STATE.plannedVelocity;
                 }
             }
+            HYD_LatchStopRamp(fb);
             return true;
         case HYD_CMD_HOLD:
             HYD_EnterHoldNow(fb, timestamp);
@@ -3583,6 +3587,61 @@ HYD_TIME HYD_ResolveStopRampSeconds(HYD_REAL startMagnitude,
     return (scaled < limit) ? scaled : limit;
 }
 
+/* Stop 入口按参考速度锁存斜坡时长（spec 2026-12-19 §4.2）。任何一步不满足就不锁存，
+ * 运行分支走逐拍公式。 */
+static void HYD_LatchStopRamp(HYD_MotionControlFB* fb) {
+    const HYD_MotionSegment* segment = &fb->_activeSegment;
+    HYD_REAL stopMs;
+    HYD_TIME tDec;
+    HYD_REAL vSeg;
+    HYD_REAL vRef;
+    HYD_REAL v0;
+    HYD_REAL mech = 0.0f;
+    HYD_REAL ratio = 0.0f;
+    HYD_REAL flow = 0.0f;
+    HYD_DiagnosticCode code = HYD_DIAG_CODE_NONE;
+    HYD_MotionDirection direction;
+    HYD_TIME rampSeconds;
+
+    fb->_stopRampLatched = false;
+    fb->_stopRampSeconds = 0.0f;
+    if (!isfinite(fb->_params.stopReferenceVelocity) ||
+        fb->_params.stopReferenceVelocity <= 0.0f) {
+        return;
+    }
+    if (segment->mode != HYD_MODE_POSITION && segment->mode != HYD_MODE_SPEED_RAMP) {
+        return;
+    }
+
+    stopMs = (fb->_stopDeceleration > 0.0f)
+        ? fb->_stopDeceleration
+        : ((segment->maxDeceleration > 0.0f) ? segment->maxDeceleration : segment->maxAcceleration);
+    tDec = HYD_MotionTimeMsToSeconds(stopMs);
+    vSeg = fabs(segment->maxVelocity);
+    if (!(tDec > 0.0) || !isfinite(vSeg) || !(vSeg > 0.0f)) {
+        return;
+    }
+
+    vRef = HYD_MotionUtils_MinReal(vSeg, fb->_params.stopReferenceVelocity);
+    direction = HYD_ResolveVelocityGainDirection(fb, segment);
+    if (HYD_MotionControlFB_ResolveMaxTemplateVelocity(fb, fb->AXIS_REF.position,
+                                                       fb->AXIS_REF.position, direction,
+                                                       &mech, &ratio, &flow, &code) &&
+        isfinite(mech) && mech > 0.0f) {
+        vRef = HYD_MotionUtils_MinReal(vRef, mech);
+    }
+
+    v0 = fabs(fb->_stopStartVel);
+    if (!isfinite(v0)) {
+        return;
+    }
+    rampSeconds = HYD_ResolveStopRampSeconds(v0, vRef, tDec);
+    if (isfinite(rampSeconds) && rampSeconds >= 0.0) {
+        fb->_stopRampSeconds = rampSeconds;
+        fb->_stopRampLatched = true;
+    }
+}
+
 static void HYD_UpdateStopCompletion(HYD_MotionControlFB* fb,
                                      const HYD_MotionSegment* segment,
                                      HYD_REAL decelMag,
@@ -3596,6 +3655,8 @@ static void HYD_UpdateStopCompletion(HYD_MotionControlFB* fb,
         fb->_isStopping = false;
         fb->_stopStartVel = 0.0f;
         fb->_stopDeceleration = 0.0f;
+        fb->_stopRampLatched = false;
+        fb->_stopRampSeconds = 0.0f;
         fb->_directSessionState = HYD_DIRECT_SESSION_DONE;
         HYD_ClearDirectPendingSlot(fb);
         HYD_SafetyStateManager_ApplyIdleState(fb, true, false);
@@ -3857,14 +3918,21 @@ static void HYD_MotionControlFB_RunRunningState(HYD_MotionControlFB* fb) {
             ? fb->_stopDeceleration
             : ((segment->maxDeceleration > 0.0f) ? segment->maxDeceleration : segment->maxAcceleration);
         HYD_REAL startMag = fabs(fb->_stopStartVel);
-        /* 有效斜坡时长按速度变化量缩放：满速起停仍用配置时长，
-         * 低速起停按 |v0|/v_seg 比例缩短，可短于一个控制周期。 */
-        HYD_TIME stopRampSeconds = HYD_ResolveStopRampSeconds(
-            startMag, segment->maxVelocity, HYD_MotionTimeMsToSeconds(stopTimeMs));
-        HYD_REAL rate = (stopRampSeconds > 0.0)
-            ? startMag / stopRampSeconds
-            : 0.0f;
-        decelMag = startMag - rate * stopElapsed;
+        if (fb->_stopRampLatched) {
+            /* <= 0 means the entry decided to cut the command this scan (spec 2026-12-19 §4.3). */
+            decelMag = (fb->_stopRampSeconds > 0.0)
+                ? startMag - (startMag / fb->_stopRampSeconds) * stopElapsed
+                : 0.0f;
+        } else {
+            /* 有效斜坡时长按速度变化量缩放：满速起停仍用配置时长，
+             * 低速起停按 |v0|/v_seg 比例缩短，可短于一个控制周期。 */
+            HYD_TIME stopRampSeconds = HYD_ResolveStopRampSeconds(
+                startMag, segment->maxVelocity, HYD_MotionTimeMsToSeconds(stopTimeMs));
+            HYD_REAL rate = (stopRampSeconds > 0.0)
+                ? startMag / stopRampSeconds
+                : 0.0f;
+            decelMag = startMag - rate * stopElapsed;
+        }
         if (decelMag < 0.0f) {
             decelMag = 0.0f;
         }
@@ -4408,6 +4476,8 @@ void HYD_MotionControlFB_Init(HYD_MotionControlFB* fb) {
     fb->_simStopStartTick = 0U;
     fb->_stopStartVel = 0.0;
     fb->_stopDeceleration = 0.0;
+    fb->_stopRampLatched = false;
+    fb->_stopRampSeconds = 0.0f;
     fb->_simTick = 0U;
     fb->_simLastFeedbackTick = 0U;
     fb->_simSegmentStartTick = 0U;
@@ -4516,6 +4586,8 @@ void HYD_MotionControlFB_SoftReset(HYD_MotionControlFB* fb) {
     fb->_simStopStartTick = 0U;
     fb->_stopStartVel = 0.0;
     fb->_stopDeceleration = 0.0;
+    fb->_stopRampLatched = false;
+    fb->_stopRampSeconds = 0.0f;
     fb->_simTick = 0U;
     fb->_simLastFeedbackTick = 0U;
     fb->_simSegmentStartTick = 0U;

@@ -1,0 +1,381 @@
+/* Stop 入口锁存与参考速度（参数 49，spec 2026-12-19 §4.2 / §4.3 / §4.5）。
+ *
+ * 夹具数值已在 Task 1 的 HEAD 上用探针验证。规划速度直接写入
+ * STATE.plannedVelocity：Stop 的 _stopStartVel 取自它。 */
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "motion_control.h"
+#include "fixtures/toggle_105.h"
+
+static int tests_run;
+static int tests_passed;
+
+#define VTOL 0.01f   /* mm/s */
+
+#define ASSERT_TRUE(cond, msg) do { \
+    ++tests_run; \
+    if (cond) { ++tests_passed; } else { printf("FAIL: %s [line %d]\n", msg, __LINE__); } \
+} while (0)
+
+#define ASSERT_NEAR(actual, expected, tol, msg) \
+    ASSERT_TRUE(fabs((double)((actual) - (expected))) <= (tol), msg)
+
+/* planner TIME_BASED, direction EXTEND, maxAcceleration/maxDeceleration 100,
+ * maxFlow 1000, velocityToFlowGain 1, positionTolerance 0.05 */
+static HYD_MotionSegment seg_direct(HYD_ControlMode mode, HYD_EndConditionType end,
+                                    HYD_REAL maxVelocity, HYD_REAL target)
+{
+    HYD_MotionSegment seg;
+    memset(&seg, 0, sizeof(seg));
+    seg.planner = HYD_PLANNER_TIME_BASED;
+    seg.mode = mode;
+    seg.endCondition = end;
+    seg.direction = HYD_DIRECTION_EXTEND;
+    seg.targetPosition = target;
+    seg.maxVelocity = maxVelocity;
+    seg.maxAcceleration = 100.0f;
+    seg.maxDeceleration = 100.0f;
+    seg.maxFlow = 1000.0f;
+    seg.velocityToFlowGain = 1.0f;
+    seg.positionTolerance = 0.05f;
+    return seg;
+}
+
+static HYD_MotionSegment seg_speed(HYD_REAL maxVelocity)
+{
+    return seg_direct(HYD_MODE_SPEED_RAMP, HYD_END_MANUAL, maxVelocity, 0.0f);
+}
+
+/* Init; USE_RECIPE=false; FLOW_TO_PUMP_SPEED_GAIN 10; PUMP_SPEED_LIMIT 3000;
+ * AXIS_REF pressure 5, position 100, velocity 0, timestamp 0;
+ * _params.responseDelayMs 20; assert WriteParameter(49, stopRef).
+ * 机构项在此夹具下 = 450 mm/s。 */
+static void init_direct(HYD_MotionControlFB* fb, HYD_REAL stopRef)
+{
+    HYD_MotionControlFB_Init(fb);
+    fb->USE_RECIPE = false;
+    fb->FLOW_TO_PUMP_SPEED_GAIN = 10.0f;
+    fb->PUMP_SPEED_LIMIT = 3000.0f;
+    fb->AXIS_REF.pressure = 5.0f;
+    fb->AXIS_REF.position = 100.0f;
+    fb->AXIS_REF.velocity = 0.0f;
+    fb->AXIS_REF.timestamp = 0.0;
+    fb->_params.responseDelayMs = 20.0f;
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(fb, 49, stopRef),
+                "parameter 49 written while idle");
+}
+
+/* LoadDirectSegment 与 StartSegment 分成两条语句；timestamp 0.001；Cycle；
+ * STATE.plannedVelocity = v0；断言 Stop(fb, timestamp, decMs) 被接受。 */
+static void start_and_stop(HYD_MotionControlFB* fb, const HYD_MotionSegment* seg,
+                           HYD_REAL v0, HYD_REAL decMs)
+{
+    HYD_MotionControlFB_LoadDirectSegment(fb, seg);
+    HYD_MotionControlFB_StartSegment(fb, 0, 0.0f);
+    fb->AXIS_REF.timestamp = 0.001;
+    HYD_MotionControlFB_Cycle(fb);
+    fb->STATE.plannedVelocity = v0;
+    ASSERT_TRUE(HYD_MotionControlFB_Stop(fb, fb->AXIS_REF.timestamp, decMs),
+                "stop admitted");
+}
+
+/* scans × {timestamp += 0.001; AXIS_REF.velocity = measured; Cycle};
+ * 返回 STATE.plannedVelocity。Stop 后的第 k 拍 = Stop 已过 k ms。 */
+static HYD_REAL planned_after(HYD_MotionControlFB* fb, int scans, HYD_REAL measured)
+{
+    for (int i = 0; i < scans; ++i) {
+        fb->AXIS_REF.timestamp += 0.001;
+        fb->AXIS_REF.velocity = measured;
+        HYD_MotionControlFB_Cycle(fb);
+    }
+    return fb->STATE.plannedVelocity;
+}
+
+/* 参数 49 = 0：逐拍与今天一致，不锁存 */
+static void test_param_off_is_legacy(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(240.0f);
+
+    init_direct(&fb, 0.0f);
+    start_and_stop(&fb, &seg, 24.0f, 200.0f);
+
+    ASSERT_NEAR(planned_after(&fb, 1, 0.0f), 22.8f, VTOL, "param off: scan 1 = 22.8");
+    ASSERT_NEAR(planned_after(&fb, 11, 0.0f), 9.6f, VTOL, "param off: scan 12 = 9.6");
+    ASSERT_TRUE(!fb._stopRampLatched, "param off: ramp must not be latched");
+}
+
+/* 占位段速度 700 被参数 49 = 140 压住：T = 400 ms × 42 / 140 = 120 ms */
+static void test_placeholder_capped_by_param(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 140.0f);
+    start_and_stop(&fb, &seg, 42.0f, 400.0f);
+
+    ASSERT_NEAR(planned_after(&fb, 60, 0.0f), 21.0f, VTOL, "capped by param: scan 60 = 21.0");
+    /* 锁存值在入口一次算定；完成拍会清零，所以在完成之前读。 */
+    ASSERT_TRUE(fb._stopRampLatched, "capped by param: ramp latched");
+    ASSERT_NEAR(fb._stopRampSeconds, 0.120f, 1e-4f, "capped by param: T = 0.120 s");
+    ASSERT_TRUE(fabs(planned_after(&fb, 60, 0.0f)) < VTOL, "capped by param: scan 120 = 0");
+}
+
+/* v0 ≥ V_ref：用满配置的 T_dec */
+static void test_fast_start_uses_full_tdec(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 140.0f);
+    start_and_stop(&fb, &seg, 200.0f, 400.0f);
+
+    ASSERT_NEAR(planned_after(&fb, 100, 0.0f), 150.0f, VTOL, "fast start: scan 100 = 150.0");
+    ASSERT_TRUE(fb._stopRampLatched, "fast start: ramp latched");
+    ASSERT_NEAR(fb._stopRampSeconds, 0.400f, 1e-4f, "fast start: T = 0.400 s");
+}
+
+/* 段速度 50 < 参数 49：段速度生效，与参数 49 = 0 相同 */
+static void test_segment_slower_than_param(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(50.0f);
+
+    init_direct(&fb, 140.0f);
+    start_and_stop(&fb, &seg, 25.0f, 100.0f);
+    ASSERT_NEAR(planned_after(&fb, 20, 0.0f), 15.0f, VTOL, "segment slower: scan 20 = 15.0");
+
+    init_direct(&fb, 0.0f);
+    start_and_stop(&fb, &seg, 25.0f, 100.0f);
+    ASSERT_NEAR(planned_after(&fb, 20, 0.0f), 15.0f, VTOL, "segment slower: same with param off");
+}
+
+/* 机构项生效：泵满流量下该位置/方向的模板速度 100 mm/s < 参数 49 */
+static void test_mech_term_binds(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 140.0f);
+    fb._params.maxFlow = 20.0f;
+    start_and_stop(&fb, &seg, 50.0f, 400.0f);
+
+    ASSERT_NEAR(planned_after(&fb, 100, 0.0f), 25.0f, VTOL, "mech term binds: scan 100 = 25.0");
+}
+
+/* 机构项查询失败：忽略该项，不报警 */
+static void test_mech_query_failure_ignored(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 140.0f);
+    HYD_MotionControlFB_LoadDirectSegment(&fb, &seg);
+    HYD_MotionControlFB_StartSegment(&fb, 0, 0.0f);
+    fb.AXIS_REF.timestamp = 0.001;
+    HYD_MotionControlFB_Cycle(&fb);
+    fb._params.velocityToFlowGain = 0.0f;
+    fb.STATE.plannedVelocity = 42.0f;
+    ASSERT_TRUE(HYD_MotionControlFB_Stop(&fb, fb.AXIS_REF.timestamp, 400.0f),
+                "mech query failure: stop admitted");
+
+    ASSERT_NEAR(planned_after(&fb, 60, 0.0f), 21.0f, VTOL, "mech query failure: scan 60 = 21.0");
+    ASSERT_TRUE(fb.FB_STATE != HYD_FB_STATE_FAULT, "mech query failure: no FAULT");
+}
+
+/* 105 夹具（tests/test_toggle_flow_percent_integration.c:25-43 的 init_axis） */
+static void init_105(HYD_MotionControlFB* fb, HYD_REAL position)
+{
+    HYD_MotionControlFB_Init(fb);
+    fb->USE_RECIPE = false;
+    fb->pumpConfig.displacementMlRev = 50.0f;
+    fb->pumpConfig.volumetricEfficiency = 0.95f;
+    fb->pumpConfig.maxSpeedRpm = 1700.0f;
+    fb->cylinderConfig.areaExtendMm2 = 3350.0f;
+    fb->cylinderConfig.areaRetractMm2 = 4800.0f;
+    fb->_params.responseDelayMs = 0.0f;
+    fb->_params.velocityTolerance = 0.0f;
+    fb->AXIS_REF.position = position;
+    fb->AXIS_REF.velocity = 0.0f;
+    fb->AXIS_REF.pressure = 20.0f;
+    fb->AXIS_REF.timestamp = 0.0f;
+    HYD_ToggleMechanismPool_Reset();
+    bind_105(fb);
+}
+
+/* 曲肘 105：x = 7.58 处泵满流量的模板速度 90.018 mm/s 是最小的 V_ref */
+static void test_toggle_105_mech_term(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg;
+
+    memset(&seg, 0, sizeof(seg));
+    seg.segmentType = HYD_SEGMENT_TYPE_OTHER;
+    seg.mode = HYD_MODE_POSITION;
+    seg.endCondition = HYD_END_POSITION;
+    seg.planner = HYD_PLANNER_POSITION_BASED;
+    seg.direction = HYD_DIRECTION_RETRACT;
+    seg.targetPosition = 5.0f;
+    seg.maxAcceleration = 480.0f;
+    seg.maxDeceleration = 400.0f;
+    seg.maxFlow = 90.0f;
+    seg.velocityToFlowGain = 1.0f;
+    seg.positionTolerance = 0.05f;
+    seg.maxVelocity = 700.0f;
+
+    init_105(&fb, 7.58f);
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, 49, 140.0f),
+                "105: parameter 49 written while idle");
+    start_and_stop(&fb, &seg, -14.29f, 400.0f);
+
+    ASSERT_NEAR(planned_after(&fb, 30, 0.0f), -7.539f, VTOL, "105: scan 30 = -7.539");
+}
+
+/* 1208 开模低速 Stop：T ≈ 1.4 ms，两拍归零；实测 78 mm/s 时不报 DONE */
+static void test_1208_low_speed_with_param(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(240.0f);
+
+    init_direct(&fb, 140.0f);
+    fb.AXIS_REF.position = 300.065f;
+    start_and_stop(&fb, &seg, 1.0f, 200.0f);
+
+    ASSERT_NEAR(planned_after(&fb, 1, 78.0f), 0.3f, VTOL, "1208: scan 1 = 0.3");
+    ASSERT_TRUE(fabs(planned_after(&fb, 1, 78.0f)) < 1e-6f, "1208: scan 2 = 0");
+    ASSERT_TRUE(!HYD_MotionControlFB_IsDone(&fb), "1208: no DONE while measured is 78 mm/s");
+    ASSERT_TRUE(fb._isStopping, "1208: Stop stays pending while the axis moves");
+
+    (void)planned_after(&fb, 1, 0.0f);
+    ASSERT_TRUE(HYD_MotionControlFB_IsDone(&fb), "1208: DONE once measured settles");
+}
+
+/* 压力段：回到压力段后记首个 IsDone 的拍号。锁存标志在 Stop 后的第 1 拍读
+ * （完成拍会清零），这样"不锁存"才是入口判定的结果。 */
+static int pressure_stop_done_scan(HYD_REAL stopRef, HYD_BOOL* latched, HYD_BOOL* fault)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg;
+    int doneScan = -1;
+
+    memset(&seg, 0, sizeof(seg));
+    seg.segmentType = HYD_SEGMENT_TYPE_HOLDING;
+    seg.mode = HYD_MODE_PRESSURE_CLOSED_LOOP;
+    seg.endCondition = HYD_END_MANUAL;
+    seg.direction = HYD_DIRECTION_HOLD;
+    seg.targetPressure = 50.0f;
+    seg.targetFlow = 5.0f;
+    seg.maxFlow = 30.0f;
+    seg.maxVelocity = 0.0f;
+    seg.maxAcceleration = 100.0f;
+    seg.maxDeceleration = 100.0f;
+    seg.pressureController = HYD_PRESSURE_CONTROLLER_P;
+    seg.pressureKp = 0.5f;
+    seg.pressureRampRate = 100.0f;
+
+    HYD_MotionControlFB_Init(&fb);
+    fb.USE_RECIPE = false;
+    fb.FLOW_TO_PUMP_SPEED_GAIN = 10.0f;
+    fb.PUMP_SPEED_LIMIT = 3000.0f;
+    fb.AXIS_REF.pressure = 40.0f;
+    fb.AXIS_REF.velocity = 0.0f;
+    fb.AXIS_REF.timestamp = 0.0f;
+    *latched = false;
+    *fault = false;
+    if (!HYD_MotionControlFB_WriteParameter(&fb, 49, stopRef)) {
+        return -2;
+    }
+    HYD_MotionControlFB_LoadDirectSegment(&fb, &seg);
+    HYD_MotionControlFB_StartSegment(&fb, 0, 0.0f);
+    for (int i = 1; i <= 10; ++i) {
+        fb.AXIS_REF.timestamp += 0.001;
+        HYD_MotionControlFB_Cycle(&fb);
+    }
+    fb.AXIS_REF.velocity = 50.0f;
+    if (!HYD_MotionControlFB_Stop(&fb, fb.AXIS_REF.timestamp, 100.0f)) {
+        return -2;
+    }
+    for (int i = 1; i <= 150 && doneScan < 0; ++i) {
+        fb.AXIS_REF.timestamp += 0.001;
+        if (i >= 2) {
+            fb.AXIS_REF.velocity = 0.0f;
+        }
+        HYD_MotionControlFB_Cycle(&fb);
+        if (i == 1) {
+            *latched = fb._stopRampLatched;
+        }
+        if (HYD_MotionControlFB_IsDone(&fb)) {
+            doneScan = i;
+        }
+    }
+    *fault = (fb.FB_STATE == HYD_FB_STATE_FAULT);
+    return doneScan;
+}
+
+/* 压力段不锁存：参数 49 = 0 与 140 的完成拍号相同 */
+static void test_pressure_stop_not_latched(void)
+{
+    HYD_BOOL latchedOff = false, faultOff = false;
+    HYD_BOOL latchedOn = false, faultOn = false;
+    int off = pressure_stop_done_scan(0.0f, &latchedOff, &faultOff);
+    int on = pressure_stop_done_scan(140.0f, &latchedOn, &faultOn);
+
+    ASSERT_TRUE(off > 0 && on == off, "pressure stop: same first DONE scan");
+    ASSERT_TRUE(off >= 95 && off <= 110, "pressure stop: DONE scan in [95, 110]");
+    ASSERT_TRUE(!latchedOn, "pressure stop: ramp must not be latched");
+    ASSERT_TRUE(!faultOff && !faultOn, "pressure stop: no FAULT");
+}
+
+/* 第二次 Stop：按新的入口速度与时长重新锁存 */
+static void test_second_stop_relatches(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 140.0f);
+    start_and_stop(&fb, &seg, 140.0f, 400.0f);
+    ASSERT_NEAR(planned_after(&fb, 10, 0.0f), 136.5f, VTOL, "second stop: scan 10 = 136.5");
+
+    ASSERT_TRUE(HYD_MotionControlFB_Stop(&fb, fb.AXIS_REF.timestamp, 100.0f),
+                "second stop: stop admitted");
+    ASSERT_NEAR(planned_after(&fb, 1, 0.0f), 135.1f, VTOL, "second stop: scan 1 = 135.1");
+}
+
+/* Abort：清掉锁存 */
+static void test_abort_clears_latch(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 140.0f);
+    start_and_stop(&fb, &seg, 42.0f, 400.0f);
+    (void)planned_after(&fb, 5, 0.0f);
+    ASSERT_TRUE(fb._stopRampLatched, "abort: latched before abort");
+
+    ASSERT_TRUE(HYD_MotionControlFB_Abort(&fb), "abort admitted");
+    fb.AXIS_REF.timestamp += 0.001;
+    HYD_MotionControlFB_Cycle(&fb);
+
+    ASSERT_TRUE(!fb._stopRampLatched, "abort: latch cleared");
+    ASSERT_TRUE(fb._stopRampSeconds == 0.0f, "abort: latched seconds cleared");
+    ASSERT_TRUE(!fb._isStopping, "abort: stop state cleared");
+}
+
+int main(void)
+{
+    test_param_off_is_legacy();
+    test_placeholder_capped_by_param();
+    test_fast_start_uses_full_tdec();
+    test_segment_slower_than_param();
+    test_mech_term_binds();
+    test_mech_query_failure_ignored();
+    test_toggle_105_mech_term();
+    test_1208_low_speed_with_param();
+    test_pressure_stop_not_latched();
+    test_second_stop_relatches();
+    test_abort_clears_latch();
+
+    printf("stop ramp reference: %d/%d passed\n", tests_passed, tests_run);
+    return (tests_run == tests_passed) ? 0 : 1;
+}

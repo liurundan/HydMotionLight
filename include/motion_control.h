@@ -358,6 +358,8 @@ typedef struct {
 
     /* --- Stop/deceleration state --- */
     HYD_BOOL _isStopping;
+    HYD_BOOL _stopRampLatched;   /* Stop ramp latched at Stop entry (spec 2026-12-19) */
+    HYD_TIME _stopRampSeconds;   /* s; latched ramp duration, <= 0 cuts the command this scan */
     HYD_TIME _stopStartTime;
     uint64_t _simStopStartTick;
     HYD_REAL _stopStartVel;

@@ -696,7 +696,8 @@ int main(void) {
     /* +40: pressure flow transition state and parameter 48.
      * Optional flow diagnostics publish four additional HYD_REAL values. */
     /* +8: parameter 49 Stop reference velocity (spec 2026-12-19). */
-    assert(sizeof(HYD_MotionControlFB) <= 3632U + (HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY ? 16U : 0U));
+    /* +8: Stop ramp latch fields _stopRampLatched / _stopRampSeconds (spec 2026-12-19). */
+    assert(sizeof(HYD_MotionControlFB) <= 3640U + (HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY ? 16U : 0U));
 #endif
     printf("Running bumpless direct mode handover tests...\n");
     test_absolute_pressure_flow_cap();
