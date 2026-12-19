@@ -603,8 +603,12 @@ static void test_stop_reference_velocity(void) {
                 "Rejected writes and soft reset preserve the reference");
     fb.STATE.active = true;   /* any non-idle state */
     ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, 49, 100.0f), "Reject writes while active");
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, 49, &value) && value == 140.0f,
+                "Rejected write while active preserves the reference");
     fb.STATE.active = false;
     ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, 49, 0.0f), "Allow disabling while idle");
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, 49, &value) && value == 0.0f,
+                "Disabled reference reads back as 0");
 }
 
 int main(void) {

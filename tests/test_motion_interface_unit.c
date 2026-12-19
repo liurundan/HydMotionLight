@@ -1981,6 +1981,12 @@ static void test_write_parameter_49_rejects_lreal_underflow(void) {
     IEC_VAL(write.VALUE) = 140.0;
     __mcl_cmd_WriteParameter(&write);
     ASSERT_TRUE(IEC_VAL(write.DONE) && !IEC_VAL(write.ERROR), "Configure Stop reference velocity via IEC");
+    IEC_VAL(write.EXECUTE) = false;
+    __mcl_cmd_WriteParameter(&write);
+    IEC_VAL(write.EXECUTE) = true;
+    IEC_VAL(write.VALUE) = 1.0e6;
+    __mcl_cmd_WriteParameter(&write);
+    ASSERT_TRUE(IEC_VAL(write.DONE) && !IEC_VAL(write.ERROR), "Parameter 49 has no upper bound");
 #if HYD_REAL_PRECISION_FLOAT
     for (int sign = -1; sign <= 1; sign += 2) {
         IEC_VAL(write.EXECUTE) = false;

@@ -3650,8 +3650,10 @@ static void HYD_LatchStopRamp(HYD_MotionControlFB* fb,
     if (!isfinite(v0)) {
         return;
     }
-    rampSeconds = HYD_ResolveStopRampSeconds(v0, vRef, tDec);
-    /* 距离约束：只对朝目标运动的 END_POSITION 位置段；到达目标时指令不低于终点速度，
+    /* v0 ≥ V_ref 直接用满 T_dec（§4.2），不经 v0 / V_ref：V_ref 极小时该比值上溢，
+     * HYD_ResolveStopRampSeconds 会返回 0 而当拍撤流。 */
+    rampSeconds = (v0 >= vRef) ? tDec : HYD_ResolveStopRampSeconds(v0, vRef, tDec);
+    /* 距离约束：只对朝目标运动的 END_POSITION 位置段；到达目标时指令不超过终点速度，
      * 滞后余量内（s_avail <= 0）当拍撤流。 */
     if (segment->mode == HYD_MODE_POSITION && segment->endCondition == HYD_END_POSITION) {
         sRem = HYD_ProjectOnDriveDirection(fb, segment->targetPosition - fb->AXIS_REF.position);

@@ -136,6 +136,22 @@ static void test_fast_start_uses_full_tdec(void)
     ASSERT_NEAR(fb._stopRampSeconds, 0.400f, 1e-4f, "fast start: T = 0.400 s");
 }
 
+/* 参数 49 取极小的有限值（1e-39 是次正规数，写入被接受）：v0 / V_ref 上溢，
+ * 仍按 v0 ≥ V_ref 用满 T_dec，不能当拍撤流 */
+static void test_tiny_reference_uses_full_tdec(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 1e-39f);
+    start_and_stop(&fb, &seg, 200.0f, 400.0f);
+
+    ASSERT_NEAR(planned_after(&fb, 1, 0.0f), 199.5f, VTOL, "tiny reference: scan 1 = 199.5");
+    /* Stop 在下一拍入口锁存；完成拍会清零，所以在第 1 拍之后、归零之前读。 */
+    ASSERT_TRUE(fb._stopRampLatched, "tiny reference: ramp latched");
+    ASSERT_NEAR(fb._stopRampSeconds, 0.400f, 1e-4f, "tiny reference: T = 0.400 s");
+}
+
 /* 段速度 50 < 参数 49：段速度生效，与参数 49 = 0 相同 */
 static void test_segment_slower_than_param(void)
 {
@@ -182,6 +198,29 @@ static void test_mech_query_failure_ignored(void)
 
     ASSERT_NEAR(planned_after(&fb, 60, 0.0f), 21.0f, VTOL, "mech query failure: scan 60 = 21.0");
     ASSERT_TRUE(fb.FB_STATE != HYD_FB_STATE_FAULT, "mech query failure: no FAULT");
+}
+
+/* 机构项本会生效（maxFlow 20 → 100 mm/s < 140）时查询失败：仍忽略该项。
+ * 第 100 拍 15.0 = 忽略（V_ref 140）；25.0 = 误用了机构项（V_ref 100）。 */
+static void test_mech_query_failure_ignored_binding(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 140.0f);
+    HYD_MotionControlFB_LoadDirectSegment(&fb, &seg);
+    HYD_MotionControlFB_StartSegment(&fb, 0, 0.0f);
+    fb.AXIS_REF.timestamp = 0.001;
+    HYD_MotionControlFB_Cycle(&fb);
+    fb._params.maxFlow = 20.0f;
+    fb._params.velocityToFlowGain = 0.0f;
+    fb.STATE.plannedVelocity = 50.0f;
+    ASSERT_TRUE(HYD_MotionControlFB_Stop(&fb, fb.AXIS_REF.timestamp, 400.0f),
+                "mech query failure (binding): stop admitted");
+
+    ASSERT_NEAR(planned_after(&fb, 100, 0.0f), 15.0f, VTOL,
+                "mech query failure (binding): scan 100 = 15.0");
+    ASSERT_TRUE(fb.FB_STATE != HYD_FB_STATE_FAULT, "mech query failure (binding): no FAULT");
 }
 
 /* 105 夹具（tests/test_toggle_flow_percent_integration.c:25-43 的 init_axis） */
@@ -426,6 +465,39 @@ static void test_distance_constraint_shortens(void)
     ASSERT_TRUE(fabs(planned_after(&fb, 30, 0.0f)) < VTOL, "distance shortens: scan 60 = 0");
 }
 
+/* RETRACT（生产中的合模方向）下距离约束生效：105 夹具，τ = 20 ms，目标在缩回方向前方 2 mm。
+ * V_ref = 机构项 90.018，基本斜坡 T = 0.4 × 40 / 90.018 = 177.7 ms；s_rem = 2，v0_d = 40，
+ * s_avail = 2 − 40 × 0.02 = 1.2，a_dist = 666.7 > 90.018 / 0.4 = 225.0，T = 40 / 666.7 = 60 ms */
+static void test_distance_constraint_retract(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg;
+
+    memset(&seg, 0, sizeof(seg));
+    seg.segmentType = HYD_SEGMENT_TYPE_OTHER;
+    seg.mode = HYD_MODE_POSITION;
+    seg.endCondition = HYD_END_POSITION;
+    seg.planner = HYD_PLANNER_POSITION_BASED;
+    seg.direction = HYD_DIRECTION_RETRACT;
+    seg.targetPosition = 5.58f;
+    seg.maxAcceleration = 480.0f;
+    seg.maxDeceleration = 400.0f;
+    seg.maxFlow = 90.0f;
+    seg.velocityToFlowGain = 1.0f;
+    seg.positionTolerance = 0.05f;
+    seg.maxVelocity = 700.0f;
+
+    init_105(&fb, 7.58f);
+    fb._params.responseDelayMs = 20.0f;
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, 49, 140.0f),
+                "retract: parameter 49 written while idle");
+    start_and_stop(&fb, &seg, -40.0f, 400.0f);
+
+    ASSERT_NEAR(planned_after(&fb, 30, 0.0f), -20.0f, VTOL, "retract: scan 30 = -20.0");
+    /* 完成拍会清零锁存值，所以在归零之前读。 */
+    ASSERT_NEAR(fb._stopRampSeconds, 0.060f, 1e-4f, "retract: T = 0.060 s");
+}
+
 /* 目标 0.5 mm < v0 × τ = 0.8 mm：T = 0，当拍撤流；实测未停稳前不报 DONE */
 static void test_distance_inside_lag_cuts_now(void)
 {
@@ -490,9 +562,11 @@ int main(void)
     test_param_off_is_legacy();
     test_placeholder_capped_by_param();
     test_fast_start_uses_full_tdec();
+    test_tiny_reference_uses_full_tdec();
     test_segment_slower_than_param();
     test_mech_term_binds();
     test_mech_query_failure_ignored();
+    test_mech_query_failure_ignored_binding();
     test_toggle_105_mech_term();
     test_1208_low_speed_with_param();
     test_pressure_stop_not_latched();
@@ -500,6 +574,7 @@ int main(void)
     test_abort_clears_latch();
     test_distance_far_target_unconstrained();
     test_distance_constraint_shortens();
+    test_distance_constraint_retract();
     test_distance_inside_lag_cuts_now();
     test_distance_skips_manual_end();
     test_distance_skips_reverse_motion();
