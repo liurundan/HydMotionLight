@@ -541,6 +541,22 @@ static void test_floor_never_harsher_than_param_off(void)
     ASSERT_TRUE(off > 0 && on >= off, "floor: param 49 never reaches zero before param off");
 }
 
+/* v0 = 0：锁存 T = 0（距离约束有下限后，这是锁存 T = 0 的唯一来源），运行分支走
+ * T <= 0 直接给 0 的一支。第 1 拍实测仍为 10 mm/s，Stop 不在当拍完成，锁存值保留。 */
+static void test_zero_start_velocity_latches_zero(void)
+{
+    HYD_MotionControlFB fb;
+    HYD_MotionSegment seg = seg_speed(700.0f);
+
+    init_direct(&fb, 140.0f);
+    start_and_stop(&fb, &seg, 0.0f, 400.0f);
+
+    ASSERT_TRUE(planned_after(&fb, 1, 10.0f) == 0.0f, "zero v0: scan 1 = 0");
+    ASSERT_TRUE(fb._stopRampLatched, "zero v0: ramp latched");
+    ASSERT_TRUE(fb._stopRampSeconds == 0.0f, "zero v0: T = 0");
+    ASSERT_TRUE(fb.FB_STATE != HYD_FB_STATE_FAULT, "zero v0: no FAULT");
+}
+
 /* END_MANUAL：目标位置不是停车判据，无距离约束 */
 static void test_distance_skips_manual_end(void)
 {
@@ -606,6 +622,7 @@ int main(void)
     test_distance_constraint_retract();
     test_distance_inside_lag_floors_at_legacy();
     test_floor_never_harsher_than_param_off();
+    test_zero_start_velocity_latches_zero();
     test_distance_skips_manual_end();
     test_distance_skips_reverse_motion();
     test_distance_uses_stored_crossing();
