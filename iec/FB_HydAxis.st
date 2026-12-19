@@ -456,6 +456,10 @@ FUNCTION_BLOCK FB_HydAxis
               IF stHydAxisRef.rPressureLimitKq > 0.0 THEN
                 SetParameter(47, stHydAxisRef.rPressureLimitKq);
               END_IF;
+              // 参数 49：Stop 斜坡参考速度 mm/s（spec 2026-12-19）；曲肘轴取工艺层最大速度，0 = 不写，保持库默认关闭
+              IF iMechBaseClass = 1 AND stHydAxisRef.rMaxSpeed > 0.0 THEN
+                SetParameter(49, stHydAxisRef.rMaxSpeed);
+              END_IF;
               IF iMechBaseClass = 1 THEN
                 iStep := 1;
               ELSE
