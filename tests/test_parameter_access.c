@@ -571,7 +571,6 @@ static void test_pressure_flow_rise_time(void) {
     const HYD_REAL invalid[] = {-1.0f, NAN, INFINITY, HYD_MAX_PRESSURE_FLOW_RISE_TIME_MS * 2.0f};
     HYD_MotionControlFB_Init(&fb);
     ASSERT_EQ((int)HYD_PARAM_PRESSURE_FLOW_RISE_TIME, 48, "IEC parameter number for pressure flow rise");
-    ASSERT_EQ((int)HYD_PARAM_COUNT, 49, "Parameter count follows parameter 48");
     ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, 48, &value) && value == 0.0f,
                 "Parameter 48 defaults to disabled");
     ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, 48, 30.0f), "Enable 30 ms full-scale rise");
@@ -586,8 +585,31 @@ static void test_pressure_flow_rise_time(void) {
                 "Zero disables flow transitions");
 }
 
+static void test_stop_reference_velocity(void) {
+    HYD_MotionControlFB fb;
+    HYD_REAL value = -1.0f;
+    const HYD_REAL invalid[] = {-1.0f, NAN, INFINITY};
+    HYD_MotionControlFB_Init(&fb);
+    ASSERT_EQ((int)HYD_PARAM_STOP_REFERENCE_VELOCITY, 49, "IEC parameter number for Stop reference velocity");
+    ASSERT_EQ((int)HYD_PARAM_COUNT, 50, "Parameter count follows parameter 49");
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, 49, &value) && value == 0.0f,
+                "Parameter 49 defaults to disabled");
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, 49, 140.0f), "Write 140 mm/s while idle");
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, 49, invalid[i]), "Reject invalid reference");
+    }
+    HYD_MotionControlFB_SoftReset(&fb);
+    ASSERT_TRUE(HYD_MotionControlFB_ReadParameter(&fb, 49, &value) && value == 140.0f,
+                "Rejected writes and soft reset preserve the reference");
+    fb.STATE.active = true;   /* any non-idle state */
+    ASSERT_TRUE(!HYD_MotionControlFB_WriteParameter(&fb, 49, 100.0f), "Reject writes while active");
+    fb.STATE.active = false;
+    ASSERT_TRUE(HYD_MotionControlFB_WriteParameter(&fb, 49, 0.0f), "Allow disabling while idle");
+}
+
 int main(void) {
     test_pressure_flow_rise_time();
+    test_stop_reference_velocity();
     test_init_sets_defaults();
     test_init_syncs_legacy_fields();
     test_write_read_roundtrip();

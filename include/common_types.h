@@ -612,6 +612,7 @@ typedef enum {
     HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR, /* bar; motion-segment pressure-limit braking margin (spec 2026-12-10 §4), 0 = off */
     HYD_PARAM_PRESSURE_LIMIT_KQ,        /* bar/s per rpm; pressure-limit brake feedforward Kq, 0 uses parameter 37 */
     HYD_PARAM_PRESSURE_FLOW_RISE_TIME,  /* 48: ms for 0..100% of pressure mode flow. 0 disables. */
+    HYD_PARAM_STOP_REFERENCE_VELOCITY,  /* 49: mm/s template velocity for the Stop ramp reference (spec 2026-12-19); 0 = off */
     HYD_PARAM_COUNT
 } HYD_ParameterNumber;
 
@@ -659,6 +660,7 @@ typedef struct {
     HYD_REAL pressureLimitBrakeBar;      /* bar; pressure-limit braking margin, 0 = off */
     HYD_REAL pressureLimitKq;            /* bar/s per rpm; pressure-limit brake Kq, 0 uses parameter 37 */
     HYD_REAL pressureFlowRiseTimeMs;      /* full-scale rise time, configured while idle */
+    HYD_REAL stopReferenceVelocity;  /* mm/s; Stop ramp reference, 0 = off */
 } HYD_MotionFBParams;
 
 /* ============================================================================

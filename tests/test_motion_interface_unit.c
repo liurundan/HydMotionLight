@@ -1971,6 +1971,29 @@ static void test_pressurehandle_105_live_cap(void) {
                 "Continuous pressure update slews the 30 to 40 percent step");
 }
 
+static void test_write_parameter_49_rejects_lreal_underflow(void) {
+    __HydMotion_framework_Init();
+    ensure_axes_allocated(1);
+    HYD_WRITEPARAMETER write = {0};
+    IEC_VAL(write.EN) = IEC_VAL(write.EXECUTE) = true;
+    IEC_VAL(write.AXISID) = 0;
+    IEC_VAL(write.PARAMETERNUMBER) = 49;
+    IEC_VAL(write.VALUE) = 140.0;
+    __mcl_cmd_WriteParameter(&write);
+    ASSERT_TRUE(IEC_VAL(write.DONE) && !IEC_VAL(write.ERROR), "Configure Stop reference velocity via IEC");
+#if HYD_REAL_PRECISION_FLOAT
+    for (int sign = -1; sign <= 1; sign += 2) {
+        IEC_VAL(write.EXECUTE) = false;
+        __mcl_cmd_WriteParameter(&write);
+        IEC_VAL(write.EXECUTE) = true;
+        IEC_VAL(write.VALUE) = sign * 1e-60;
+        __mcl_cmd_WriteParameter(&write);
+        ASSERT_TRUE(!IEC_VAL(write.DONE) && IEC_VAL(write.ERROR),
+                    "LREAL underflow must not silently disable parameter 49");
+    }
+#endif
+}
+
 static void test_pressurehandle_latches_controller_until_next_execute(void) {
     HYD_PRESSUREHANDLE ph;
     HYD_MotionControlFB* fb;
@@ -3714,6 +3737,7 @@ int main(void) {
     test_pressurehandle_does_not_move_non_simulation_feedback();
     test_pressurehandle_accepts_continuousupdate_and_updates_active_target();
     test_pressurehandle_105_live_cap();
+    test_write_parameter_49_rejects_lreal_underflow();
     test_pressurehandle_latches_controller_until_next_execute();
     test_pressurehandle_en_false_clears_outputs();
     test_pressurehandle_rejects_invalid_axis_index();

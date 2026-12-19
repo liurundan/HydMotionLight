@@ -24,10 +24,11 @@ int main(void) {
         return 1;
     }
     /* Float, short-enum production layout before pressure flow transitions
-     * used 3312 B/axis. Budget 40 B including the new axis parameter. */
+     * used 3312 B/axis. Budget 48 B: parameters 48/49 and the Stop ramp latch
+     * (user-approved 2026-12-19). */
 #if HYD_REAL_PRECISION_FLOAT && HYD_ENABLE_MECHANISM_TELEMETRY && !HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY
-    if (perAxis > 3312U + 40U) {
-        printf("FAIL: pressure flow transition exceeds 40 B/axis budget\n");
+    if (perAxis > 3312U + 48U) {
+        printf("FAIL: per-axis FB exceeds the 48 B/axis budget\n");
         return 1;
     }
 #endif

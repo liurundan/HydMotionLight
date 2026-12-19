@@ -4388,6 +4388,7 @@ void HYD_MotionControlFB_Init(HYD_MotionControlFB* fb) {
     fb->_params.pressureLimitBrakeBar = 0.0f;
     fb->_params.pressureLimitKq = 0.0f;
     fb->_params.pressureFlowRiseTimeMs = 0.0f;
+    fb->_params.stopReferenceVelocity = 0.0f;
 
     /* Legacy defaults — used when pumpConfig/cylinderConfig are not configured.
      * pumpConfig and cylinderConfig are zero after memset — inactive by default. */
@@ -5037,6 +5038,7 @@ HYD_BOOL HYD_MotionControlFB_ReadParameter(const HYD_MotionControlFB* fb, int pa
         case HYD_PARAM_PRESSURE_LIMIT_BRAKE_BAR:       *value = fb->_params.pressureLimitBrakeBar; break;
         case HYD_PARAM_PRESSURE_LIMIT_KQ:              *value = fb->_params.pressureLimitKq; break;
         case HYD_PARAM_PRESSURE_FLOW_RISE_TIME:        *value = fb->_params.pressureFlowRiseTimeMs; break;
+        case HYD_PARAM_STOP_REFERENCE_VELOCITY:        *value = fb->_params.stopReferenceVelocity; break;
         default: return false;
     }
     return true;
@@ -5235,6 +5237,10 @@ HYD_BOOL HYD_MotionControlFB_WriteParameter(HYD_MotionControlFB* fb, int paramNu
             if (!HYD_CanWriteIdleCalibration(fb) || !isfinite(value) ||
                 value < 0.0f || value > HYD_MAX_PRESSURE_FLOW_RISE_TIME_MS) return false;
             fb->_params.pressureFlowRiseTimeMs = value;
+            break;
+        case HYD_PARAM_STOP_REFERENCE_VELOCITY:
+            if (!HYD_CanWriteIdleCalibration(fb) || !isfinite(value) || value < 0.0f) return false;
+            fb->_params.stopReferenceVelocity = value;
             break;
         default: return false;
     }

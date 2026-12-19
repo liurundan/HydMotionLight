@@ -695,7 +695,8 @@ int main(void) {
      * +80: 限压制动点交接状态（spec 2026-12-10）（状态 +76，FB 尾部 8 字节对齐 +4）。 */
     /* +40: pressure flow transition state and parameter 48.
      * Optional flow diagnostics publish four additional HYD_REAL values. */
-    assert(sizeof(HYD_MotionControlFB) <= 3624U + (HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY ? 16U : 0U));
+    /* +8: parameter 49 Stop reference velocity (spec 2026-12-19). */
+    assert(sizeof(HYD_MotionControlFB) <= 3632U + (HYD_ENABLE_FLOW_DIAGNOSTIC_TELEMETRY ? 16U : 0U));
 #endif
     printf("Running bumpless direct mode handover tests...\n");
     test_absolute_pressure_flow_cap();

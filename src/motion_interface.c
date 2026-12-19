@@ -3364,9 +3364,12 @@ void __mcl_cmd_WriteParameter(HYD_WRITEPARAMETER *data__)
         IEC_LREAL value = __GET_VAR(data__->VALUE);
         int number = __GET_VAR(data__->PARAMETERNUMBER);
         /* Do not let a nonzero LREAL narrow to the opt-out value. */
-        HYD_BOOL representable = number != HYD_PARAM_PRESSURE_FLOW_RISE_TIME ||
-            (value >= 0.0 && value <= HYD_MAX_PRESSURE_FLOW_RISE_TIME_MS &&
-             (value == 0.0 || (HYD_REAL)value > 0.0f));
+        HYD_BOOL representable =
+            (number != HYD_PARAM_PRESSURE_FLOW_RISE_TIME ||
+             (value >= 0.0 && value <= HYD_MAX_PRESSURE_FLOW_RISE_TIME_MS &&
+              (value == 0.0 || (HYD_REAL)value > 0.0f))) &&
+            (number != HYD_PARAM_STOP_REFERENCE_VELOCITY ||
+             (value >= 0.0 && (value == 0.0 || (HYD_REAL)value > 0.0f)));
         if (representable && HYD_MotionControlFB_WriteParameter(fb, number, (HYD_REAL)value))
         {
             __SET_VAR(data__->, DONE,, true);
